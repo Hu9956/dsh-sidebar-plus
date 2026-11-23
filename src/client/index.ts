@@ -1,25 +1,19 @@
 /**
  * @kewen/dsh-sidebar-plus Client Plugin
- * macOS 三态工作台：分栏伴生 / 宽幅工作台 / 极致沉浸（GPU 合成层 FLIP 升级版）
+ * macOS 三态工作台：分栏伴生 / 宽幅工作台 / 极致沉浸
  *
  * 实现要点：
  * - 选择器只用 DSH 宿主渲染的 data 属性（data-shell-* / data-rightbar-col / data-sidebar-right-*），
- *   不按 CSS Module 类名子串匹配（仅对左侧栏列使用 :first-child:not([data-shell-overlay]) 精准命中）
- * - 侧栏宽度直接取 frame 内联 gridTemplateColumns 的第一列与第三列（宿主 computeColumns 的结果）
+ *   不按 CSS Module 类名子串匹配
+ * - 侧栏宽度直接取 frame 内联 gridTemplateColumns 的第一列（宿主 computeColumns 的结果），
+ *   不测量 DOM；折叠时宿主在 darwin 上写 0px
  * - 顶栏避让沿用宿主的 --dsh-frame-leading-clearance（窗口化 160px / 原生全屏 84px）
  * - 拖拽侧栏期间通过 @kewen/dsh-ui 的 beginGlobalDrag() 挂载引用计数 html[data-dsh-dragging]，
  *   防止右侧全屏子面板（白板 / 扩展等 iframe）吞噬拖拽指针事件
- * - 开合与三态宽度切换采用「第 0 帧网格一步到位（1 次排版）+ WAAPI 合成层滑行/裁切揭开」，
- *   全屏期间为底层聊天流开启 content-visibility: hidden 彻底免除后台不可见重排
- * - 卸载时还原所有 DOM 副作用（样式 + CSS 变量 + 合成层标记 + 拖拽护盾 + observer）
+ * - 卸载时还原所有 DOM 副作用（样式 + CSS 变量 + 拖拽护盾 + observer）
  */
 
 import { beginGlobalDrag } from '@kewen/dsh-ui/host-bridge'
-import {
-  cancelCompositorFlip,
-  prefersReducedMotion,
-  runCompositorFlip,
-} from '@kewen/dsh-ui/motion'
 import { injectPluginStyles } from '@kewen/dsh-ui/style-sheet'
 
 // ---------------------------------------------------------------------------
@@ -30,15 +24,6 @@ export const STYLE_ID = '@kewen/dsh-sidebar-plus'
 
 /** 插件自定义 CSS 变量（写入 documentElement） */
 export const WIDTH_VAR = '--dsh-active-sidebar-width'
-
-/** 启用右栏/侧栏 GPU 合成层瞬时提交与 WAAPI 动画的根属性 */
-export const COMPOSITOR_ATTR = 'data-dsh-sp-compositor'
-
-/** 右栏关闭滑出期间临时脱离 0px 网格轨道的标记 */
-export const CLOSING_ATTR = 'data-dsh-sp-closing'
-
-/** 全屏态下收起左侧栏期间临时脱离 0px 网格轨道的标记 */
-export const SIDEBAR_CLOSING_ATTR = 'data-dsh-sp-sidebar-closing'
 
 /** DSH 侧栏初始宽度（与 layoutInfo.sidebar 默认值一致），仅作 JS 写入前的回退 */
 const DSH_SIDEBAR_DEFAULT_PX = 280
@@ -52,7 +37,6 @@ const SEL = {
   frame: ':has(> [data-shell-overlay])',
   overlay: '[data-shell-overlay]',
   center: ':has(+ [data-rightbar-col])',
-  rightCol: '[data-rightbar-col]',
   leading: '[data-shell-leading]',
   session: '[data-sidebar-right-session]:not([hidden])',
   panel: '[data-sidebar-right-panel="fullscreen"]',
@@ -86,11 +70,9 @@ html[data-dsh-dragging] iframe {
   pointer-events: none !important;
 }
 
-/* ========== 1. 遮罩与后台免排版：前台活跃会话全屏时隐藏底层聊天流并跳过其后台重排 ========== */
+/* ========== 1. 遮罩：前台活跃会话全屏时隐藏底层聊天流 ========== */
 ${F}[data-rightbar-fullscreen]:has(${P}) > ${SEL.center} {
   visibility: hidden !important;
-  content-visibility: hidden !important;
-  contain-intrinsic-size: auto 1000px;
   transition: visibility 0s linear var(--ds-transition-duration-slow, 0.3s) !important;
 }
 
@@ -103,46 +85,6 @@ ${F} ${P} {
 /* 拖拽侧栏时宿主关闭了网格过渡，面板同步跟手 */
 ${F}[data-dragging] ${P} {
   transition: none !important;
-}
-
-/* ========== 2b. 合成层 FLIP 接管：压掉主线程 300ms 逐帧列宽重排，第 0 帧一步到位 ========== */
-html[${COMPOSITOR_ATTR}] {
-  --dsh-sp-close-inset: 6px;
-}
-html[data-fullscreen][${COMPOSITOR_ATTR}] {
-  --dsh-sp-close-inset: 0px;
-}
-html[${COMPOSITOR_ATTR}] ${F},
-html[${COMPOSITOR_ATTR}] ${F} > *,
-html[${COMPOSITOR_ATTR}] ${F} ${P},
-html[${COMPOSITOR_ATTR}] ${F}[data-rightbar-fullscreen]:has(${P}) > ${SEL.center} {
-  transition: none !important;
-}
-html[${COMPOSITOR_ATTR}] ${F} > ${SEL.rightCol}[${CLOSING_ATTR}] {
-  position: absolute !important;
-  top: var(--dsh-sp-close-inset, 6px) !important;
-  right: var(--dsh-sp-close-inset, 6px) !important;
-  bottom: var(--dsh-sp-close-inset, 6px) !important;
-  margin: 0 !important;
-  border-radius: 0 15px 15px 0; /* dsh-allow-corner */
-  corner-shape: round; /* dsh-allow-corner */
-  box-shadow: 0 0 0 .5px var(--dsw-alias-border-l3);
-  overflow: clip !important;
-  z-index: 35 !important;
-  pointer-events: none !important;
-}
-html[data-fullscreen][${COMPOSITOR_ATTR}] ${F} > ${SEL.rightCol}[${CLOSING_ATTR}] {
-  border-radius: 0; /* dsh-allow-corner */
-  corner-shape: round; /* dsh-allow-corner */
-  box-shadow: none;
-}
-html[${COMPOSITOR_ATTR}] ${F} > [${SIDEBAR_CLOSING_ATTR}] {
-  position: absolute !important;
-  top: 0 !important;
-  left: 0 !important;
-  bottom: 0 !important;
-  z-index: 42 !important;
-  pointer-events: none !important;
 }
 
 /* ========== 3. Chrome：dockkit column-0 的 inline-start 避让 ========== */
@@ -175,7 +117,7 @@ export function injectSidebarPlusStyles(): () => void {
 }
 
 // ---------------------------------------------------------------------------
-// 侧栏宽度同步 + [data-dragging] 全局拖拽护盾 + 右栏/侧栏合成层 FLIP 动画控制器
+// 侧栏宽度同步 + [data-dragging] 全局拖拽护盾：frame 内联 gridTemplateColumns → CSS 变量
 // ---------------------------------------------------------------------------
 
 /** 解析 `280px minmax(...) minmax(...)` 的第一列，失败返回 null */
@@ -184,34 +126,16 @@ export function parseSidebarColumn(gridTemplateColumns: string): number | null {
   return match ? Number(match[1]) : null
 }
 
-/** 解析第三列（右栏 push 轨道像素宽度），失败返回 null */
-export function parseRightbarColumn(gridTemplateColumns: string): number | null {
-  const match = /\s(\d+(?:\.\d+)?)px\s*$/.exec(gridTemplateColumns)
-  return match ? Number(match[1]) : null
-}
-
-interface ShellSnapshot {
-  rightCollapsed: boolean
-  rightFullscreen: boolean
-  sidebarCollapsed: boolean
-  sidebarWidth: number
-  rightWidth: number
-}
-
 export class SidebarWidthSync {
   private readonly root: HTMLElement
   private readonly doc: Document
   private frameEl: HTMLElement | null = null
   private lastWidth: number | null = null
-  private prevSnap: ShellSnapshot | null = null
-  private lastNonZeroRightWidth = 380
-  private lastNonZeroSidebarWidth = DSH_SIDEBAR_DEFAULT_PX
   private endDrag: (() => void) | null = null
-  /** 监听 frame 的 style、拖拽与开合/三态属性 */
+  /** 监听 frame 的 style 与 data-dragging（重算列宽 + 拖拽期间屏蔽子 iframe 吞指针） */
   private frameObserver: MutationObserver | null = null
   /** 已绑定时只看 frame 父节点的直接子节点，未绑定时看整棵树 */
   private probeObserver: MutationObserver | null = null
-  private animatedTargets = new Set<HTMLElement>()
   private disposed = false
 
   constructor(root: HTMLElement, doc?: Document) {
@@ -221,23 +145,17 @@ export class SidebarWidthSync {
 
   start(): void {
     if (typeof MutationObserver === 'undefined') return
-    if (this.root.getAttribute('data-platform') === 'darwin' || this.root.dataset?.platform === 'darwin') {
-      this.root.setAttribute(COMPOSITOR_ATTR, '')
-    }
     this.bind()
   }
 
   dispose(): void {
     this.disposed = true
     this.releaseDrag()
-    this.clearAllFlights()
     this.frameObserver?.disconnect()
     this.probeObserver?.disconnect()
     this.frameObserver = null
     this.probeObserver = null
     this.frameEl = null
-    this.prevSnap = null
-    this.root.removeAttribute(COMPOSITOR_ATTR)
     this.root.style.removeProperty(WIDTH_VAR)
   }
 
@@ -249,270 +167,23 @@ export class SidebarWidthSync {
     }
   }
 
-  private clearRightClosing(rightCol: HTMLElement | null): void {
-    if (!rightCol) return
-    rightCol.removeAttribute(CLOSING_ATTR)
-    rightCol.style.width = ''
-    rightCol.style.zIndex = ''
-  }
-
-  private clearSidebarClosing(sidebarCol: HTMLElement | null): void {
-    if (!sidebarCol) return
-    sidebarCol.removeAttribute(SIDEBAR_CLOSING_ATTR)
-    sidebarCol.style.width = ''
-    sidebarCol.style.zIndex = ''
-  }
-
-  private clearAllFlights(): void {
-    for (const el of this.animatedTargets) {
-      cancelCompositorFlip(el)
-    }
-    this.animatedTargets.clear()
-    if (this.frameEl) {
-      this.clearRightClosing(this.findRightCol(this.frameEl))
-      this.clearSidebarClosing(this.findSidebarCol(this.frameEl))
-    }
-  }
-
-  private trackFlip(el: HTMLElement, opts: Parameters<typeof runCompositorFlip>[1]): void {
-    this.animatedTargets.add(el)
-    const userFinish = opts.onFinish
-    runCompositorFlip(el, {
-      ...opts,
-      onFinish: (cancelled) => {
-        this.animatedTargets.delete(el)
-        userFinish?.(cancelled)
-      },
-    })
-  }
-
   private findFrame(): HTMLElement | null {
     return this.doc.querySelector<HTMLElement>(SEL.overlay)?.parentElement ?? null
   }
 
-  private findRightCol(frame: HTMLElement): HTMLElement | null {
-    return frame.querySelector<HTMLElement>(`:scope > ${SEL.rightCol}`) ?? null
-  }
-
-  private findCenterCol(frame: HTMLElement, rightCol: HTMLElement | null): HTMLElement | null {
-    const prev = rightCol?.previousElementSibling
-    return prev ? (prev as HTMLElement) : null
-  }
-
-  private findSidebarCol(frame: HTMLElement): HTMLElement | null {
-    const first = frame.firstElementChild as HTMLElement | null
-    if (!first) return null
-    if (first.hasAttribute('data-shell-overlay') || first.hasAttribute('data-rightbar-col')) return null
-    return first
-  }
-
-  private readSnapshot(frame: HTMLElement): ShellSnapshot {
-    const cols = frame.style.gridTemplateColumns
-    const parsedLeft = parseSidebarColumn(cols)
-    const parsedRight = parseRightbarColumn(cols)
-    const rightCollapsed = frame.hasAttribute('data-rightbar-collapsed')
-    const rightFullscreen = frame.hasAttribute('data-rightbar-fullscreen')
-    const sidebarCollapsed = frame.hasAttribute('data-sidebar-collapsed') || parsedLeft === 0
-
-    const sidebarWidth = parsedLeft !== null
-      ? parsedLeft
-      : (sidebarCollapsed ? 0 : this.lastNonZeroSidebarWidth)
-    if (sidebarWidth > 0) this.lastNonZeroSidebarWidth = sidebarWidth
-
-    let rightWidth = parsedRight !== null ? parsedRight : 0
-    if (rightWidth <= 0 && !rightCollapsed && !rightFullscreen) {
-      const rectW = this.findRightCol(frame)?.getBoundingClientRect?.().width ?? 0
-      rightWidth = rectW > 0 ? rectW : this.lastNonZeroRightWidth
-    }
-    if (rightWidth > 0) this.lastNonZeroRightWidth = rightWidth
-
-    return {
-      rightCollapsed,
-      rightFullscreen,
-      sidebarCollapsed,
-      sidebarWidth,
-      rightWidth,
-    }
-  }
-
-  private animateTransition(frame: HTMLElement, prev: ShellSnapshot, curr: ShellSnapshot): void {
-    const rightCol = this.findRightCol(frame)
-    const centerCol = this.findCenterCol(frame, rightCol)
-    const chatTarget = centerCol?.querySelector<HTMLElement>('[data-conversation-scroll]') ?? centerCol
-    const sidebarCol = this.findSidebarCol(frame)
-
-    // 1. 右侧工作台：开（Collapsed -> Open）
-    if (prev.rightCollapsed && !curr.rightCollapsed) {
-      this.clearRightClosing(rightCol)
-      if (!curr.rightFullscreen && rightCol) {
-        const w = Math.max(240, Math.round(curr.rightWidth || this.lastNonZeroRightWidth))
-        rightCol.style.zIndex = '35'
-        this.trackFlip(rightCol, {
-          keyframes: [
-            { transform: `translate3d(${w + 12}px, 0, 0)` },
-            { transform: 'translate3d(0, 0, 0)' },
-          ],
-          duration: 260,
-          onFinish: () => {
-            rightCol.style.zIndex = ''
-          },
-        })
-        if (chatTarget) {
-          this.trackFlip(chatTarget, {
-            keyframes: [
-              { transform: `translate3d(${Math.round(w * 0.5)}px, 0, 0)` },
-              { transform: 'translate3d(0, 0, 0)' },
-            ],
-            duration: 260,
-          })
-        }
-      } else if (curr.rightFullscreen) {
-        const panelEl = frame.querySelector<HTMLElement>(P)
-        if (panelEl) {
-          this.trackFlip(panelEl, {
-            keyframes: [
-              { transform: 'translate3d(48px, 0, 0)', opacity: 0 },
-              { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-            ],
-            duration: 240,
-          })
-        }
-      }
-      return
-    }
-
-    // 2. 右侧工作台：关（Open -> Collapsed）
-    if (!prev.rightCollapsed && curr.rightCollapsed) {
-      if (!prev.rightFullscreen && rightCol) {
-        const w = Math.max(240, Math.round(prev.rightWidth || this.lastNonZeroRightWidth))
-        rightCol.setAttribute(CLOSING_ATTR, '')
-        rightCol.style.width = `${w}px`
-        this.trackFlip(rightCol, {
-          keyframes: [
-            { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-            { transform: `translate3d(${w + 16}px, 0, 0)`, opacity: 0.85 },
-          ],
-          duration: 220,
-          onFinish: () => {
-            this.clearRightClosing(rightCol)
-          },
-        })
-        if (chatTarget) {
-          this.trackFlip(chatTarget, {
-            keyframes: [
-              { transform: `translate3d(${-Math.round(w * 0.5)}px, 0, 0)` },
-              { transform: 'translate3d(0, 0, 0)' },
-            ],
-            duration: 220,
-          })
-        }
-      }
-      return
-    }
-
-    // 3. 宽度三态：态 1（分栏）-> 态 2 / 态 3（宽幅 / 极致沉浸）——右缘锚定 + GPU clip-path 左缘揭开
-    if (!curr.rightCollapsed && !prev.rightFullscreen && curr.rightFullscreen) {
-      const panelEl = frame.querySelector<HTMLElement>(P)
-      if (panelEl) {
-        const winW = this.doc.defaultView?.innerWidth || 1440
-        const targetW = Math.max(0, winW - (curr.sidebarCollapsed ? 0 : curr.sidebarWidth))
-        const prevW = prev.rightWidth || this.lastNonZeroRightWidth
-        const deltaW = Math.max(0, Math.round(targetW - prevW))
-        if (deltaW > 8) {
-          this.trackFlip(panelEl, {
-            keyframes: [
-              { clipPath: `inset(6px 6px 6px ${deltaW}px round 0px 15px 15px 0px)` },
-              { clipPath: 'inset(0px 0px 0px 0px round 0px)' },
-            ],
-            duration: 240,
-          })
-        }
-      }
-      return
-    }
-
-    // 4. 宽度三态：态 2 / 态 3 -> 态 1（分栏）——第 0 帧到位 + 轻盈微收拢
-    if (!curr.rightCollapsed && prev.rightFullscreen && !curr.rightFullscreen) {
-      if (rightCol) {
-        this.trackFlip(rightCol, {
-          keyframes: [
-            { transform: 'translate3d(-20px, 0, 0)', opacity: 0.88 },
-            { transform: 'translate3d(0, 0, 0)', opacity: 1 },
-          ],
-          duration: 180,
-        })
-      }
-      if (chatTarget) {
-        this.trackFlip(chatTarget, {
-          keyframes: [
-            { transform: 'translate3d(-24px, 0, 0)' },
-            { transform: 'translate3d(0, 0, 0)' },
-          ],
-          duration: 180,
-        })
-      }
-      return
-    }
-
-    // 5. 宽度三态：态 2 <-> 态 3（全屏期间按 ⌘B 收放左侧栏）——左侧栏独立合成层滑行，底层聊天免排版
-    if (!curr.rightCollapsed && curr.rightFullscreen && prev.sidebarCollapsed !== curr.sidebarCollapsed && sidebarCol) {
-      if (curr.sidebarCollapsed) {
-        const sw = Math.max(180, Math.round(prev.sidebarWidth || this.lastNonZeroSidebarWidth))
-        sidebarCol.setAttribute(SIDEBAR_CLOSING_ATTR, '')
-        sidebarCol.style.width = `${sw}px`
-        this.trackFlip(sidebarCol, {
-          keyframes: [
-            { transform: 'translate3d(0, 0, 0)' },
-            { transform: `translate3d(${-sw}px, 0, 0)` },
-          ],
-          duration: 220,
-          onFinish: () => {
-            this.clearSidebarClosing(sidebarCol)
-          },
-        })
-      } else {
-        this.clearSidebarClosing(sidebarCol)
-        const sw = Math.max(180, Math.round(curr.sidebarWidth || this.lastNonZeroSidebarWidth))
-        sidebarCol.style.zIndex = '42'
-        this.trackFlip(sidebarCol, {
-          keyframes: [
-            { transform: `translate3d(${-sw}px, 0, 0)` },
-            { transform: 'translate3d(0, 0, 0)' },
-          ],
-          duration: 240,
-          onFinish: () => {
-            sidebarCol.style.zIndex = ''
-          },
-        })
-      }
-    }
-  }
-
   private sync = (): void => {
     if (this.disposed || !this.frameEl) return
-    const frame = this.frameEl
-    const dragging = frame.hasAttribute('data-dragging')
-    if (dragging) {
+    if (this.frameEl.hasAttribute('data-dragging')) {
       if (this.endDrag === null) {
         this.endDrag = beginGlobalDrag(this.doc)
       }
     } else {
       this.releaseDrag()
     }
-
-    const width = parseSidebarColumn(frame.style.gridTemplateColumns)
-    if (width !== null && width !== this.lastWidth) {
-      this.lastWidth = width
-      this.root.style.setProperty(WIDTH_VAR, `${Math.round(width)}px`)
-    }
-
-    const curr = this.readSnapshot(frame)
-    const prev = this.prevSnap
-    this.prevSnap = curr
-
-    if (prev !== null && !dragging && !prefersReducedMotion(this.doc)) {
-      this.animateTransition(frame, prev, curr)
-    }
+    const width = parseSidebarColumn(this.frameEl.style.gridTemplateColumns)
+    if (width === null || width === this.lastWidth) return
+    this.lastWidth = width
+    this.root.style.setProperty(WIDTH_VAR, `${Math.round(width)}px`)
   }
 
   private bind = (): void => {
@@ -524,7 +195,6 @@ export class SidebarWidthSync {
     this.probeObserver?.disconnect()
     this.frameObserver = null
     this.frameEl = frame
-    this.prevSnap = null
 
     if (!frame) {
       this.releaseDrag()
@@ -535,16 +205,7 @@ export class SidebarWidthSync {
     }
 
     this.frameObserver = new MutationObserver(this.sync)
-    this.frameObserver.observe(frame, {
-      attributes: true,
-      attributeFilter: [
-        'style',
-        'data-dragging',
-        'data-rightbar-collapsed',
-        'data-rightbar-fullscreen',
-        'data-sidebar-collapsed',
-      ],
-    })
+    this.frameObserver.observe(frame, { attributes: true, attributeFilter: ['style', 'data-dragging'] })
     // frame 被替换时，其父节点的直接子节点会变化
     this.probeObserver = new MutationObserver(this.bind)
     this.probeObserver.observe(frame.parentNode ?? this.root, { childList: true })
