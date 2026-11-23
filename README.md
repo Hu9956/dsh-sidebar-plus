@@ -1,24 +1,23 @@
 # @kewen/dsh-sidebar-plus
 
-**DSH 侧栏 Plus（macOS 渐进式全屏三态工作台）**
+**DSH 侧栏 Plus（macOS GPU 合成层三栏动效与渐进式全屏三态工作台）**
 
-为 DeepSeek Harness (DSH) macOS 桌面端提供 Codex 级三层渐进式工作台体验，彻底解决官方在 macOS 下全屏时粗暴遮挡左侧导航栏的缺陷。
+为 DeepSeek Harness (DSH) macOS 桌面端提供 120fps 合成层左右侧栏开合动效与 Codex 级三层渐进式工作台体验。
 
 ---
 
 ## 核心特性
 
+- **全合成层 120fps 左右侧栏开合与三态切换（v0.2.0）**：
+  - **单次排版 + GPU WAAPI FLIP**：接管宿主 `grid-template-columns`、`margin`、`max-width` 与 `padding-right` 的 300ms 逐帧主线程重排，在第 0 帧一次性完成列宽提交并预同步 `--dsh-conversation-column-width`，全程由 GPU `translate3d` / `opacity` / `clip-path` 驱动；
+  - **物理空间一致与零黑缝**：支持 Inset 圆角卡片同心左圆角滑移、右栏分栏滑入底色无缝桥接、全屏落定后延迟挂载 `content-visibility: hidden` 免除后台聊天重排，以及任意时刻半途反向点击的实时坐标连续接力。
 - **三层渐进式视界（Codex 体验）**：
   - **态 1（分栏伴生）**：左侧栏 + 中间聊天 + 右侧工具（白板/浏览器/代码/监控）；
-  - **态 2（宽幅工作台）**：点击右上角全屏，中间聊天区平滑折叠，右侧面板占据中央主视界，**左侧导航栏完好保留、随时可用**；
+  - **态 2（宽幅工作台）**：点击右上角全屏，中间聊天区平滑收起，右侧面板占据中央主视界，**左侧导航栏完好保留、随时可用**；
   - **态 3（极致沉浸）**：按 Mac 原生快捷键 `⌘B` 收起左侧栏，直接达成 100% 满屏无干扰大画布/浏览器。
-- **全局通用适配**：
-  - 自动对右侧栏所有 Tab 通用生效（DSH 白板 Plus、内置浏览器、文件 Diff / 代码审查、自动化任务等）。
-- **智能安全避让**：
-  - 左侧栏展开时，交通灯位于侧栏上方，Tab 栏只保留 10px 起始间距，标题紧凑靠左；
-  - 左侧栏折叠时，避让值为宿主的 `--dsh-frame-leading-clearance`（窗口化 160px / 原生全屏 84px）再加 10px，保护 macOS 红黄绿窗口控制按钮与左上角按钮不被遮盖。
-- **极简架构，零性能损耗**：
-  - 用 `MutationObserver` 监听 frame 内联的 `gridTemplateColumns`，直接取第一列作为侧栏宽度，不测量 DOM，零臃肿依赖。
+- **智能安全避让与全局拖拽护盾**：
+  - 左侧栏展开时 Tab 栏保留 10px 起始间距；折叠时沿用宿主 `--dsh-frame-leading-clearance`（窗口化 160px / 原生全屏 84px）+ 10px 避让交通灯与左上角控制钮；
+  - 分屏拖拽期间自动挂载 `html[data-dsh-dragging]` 屏蔽子 `iframe` 吞噬指针，1:1 实时跟手。
 
 ---
 

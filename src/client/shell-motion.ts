@@ -1,0 +1,1166 @@
+/**
+ * @kewen/dsh-sidebar-plus GPU 合成层三栏壳层动效引擎（Left Sidebar + Center Card + Right Workbench）
+ *
+ * 核心物理与渲染管线不变量：
+ * 1. 零逐帧主线程排版（Single-Layout Frame-0 Commit）：
+ *    宿主默认对 AppFrame 过渡 `grid-template-columns`（0.3s）并伴随 `margin` / `max-width` / `padding-right` 过渡，
+ *    导致每帧触发整棵对话 Markdown、ResizeObserver（ConversationWidthControls / observeControlRow / SessionInfo）
+ *    与 Electron 拖拽区几何重算，300ms 内严重掉帧至 1~2 帧且右栏合成层与网格列宽脱节撕裂出黑缝。
+ *    本模块将网格轨道与列宽在第 0 帧一次性到位（仅 1 次排版），全程由 GPU 合成层 `translate3d` / `opacity` / `clip-path` 驱动。
+ * 2. 真实硬件输入与程序化双通道 `First` 采样：
+ *    捕获阶段监听 `pointerdown` / `click` / `keydown` 采集变换中（含 WAAPI 半途打断）的实时屏幕几何；
+ *    无输入事件（如 Agent 工具自动打开文件面板）时自动回退至稳态缓存几何，支持任意时刻丝滑反向接力。
+ * 3. 微任务顺序与列宽预同步：
+ *    在 MutationObserver 微任务中立即置位 `[data-dsh-sp-flight]` 冻结子层 CSS 过渡，再通过 `queueMicrotask`
+ *    排在 `SessionInfo` 的 `flushSync(measure)` 之后提交测量，并预同步 `--dsh-conversation-column-width`，
+ *    确保 `Last` 一次读准终态且使同帧后续 `ResizeObserver` 化为零开销空操作。
+ */
+
+import {
+  cancelCompositorFlip,
+  prefersReducedMotion,
+  runCompositorFlip,
+} from '@kewen/dsh-ui/motion'
+
+export const FLIGHT_ATTR = 'data-dsh-sp-flight'
+export const CARD_ATTR = 'data-dsh-sp-card'
+export const FS_SETTLED_ATTR = 'data-dsh-sp-fs-settled'
+export const FS_EXITING_ATTR = 'data-dsh-sp-fs-exiting'
+export const LEFT_CLOSING_ATTR = 'data-dsh-sp-left-closing'
+export const LEFT_EXPANDING_ATTR = 'data-dsh-sp-left-expanding'
+export const RIGHT_OPENING_ATTR = 'data-dsh-sp-right-opening'
+export const RIGHT_CLOSING_ATTR = 'data-dsh-sp-right-closing'
+export const RIGHT_CLOSING_FS_ATTR = 'data-dsh-sp-right-closing-fs'
+
+export const LEFT_DELTA_VAR = '--dsh-sp-left-delta'
+export const LEFT_CLOSE_W_VAR = '--dsh-sp-left-close-w'
+export const LAST_SIDEBAR_W_VAR = '--dsh-sp-last-sidebar-w'
+export const RIGHT_DELTA_VAR = '--dsh-sp-right-delta'
+export const CARD_BG_VAR = '--dsh-sp-card-bg'
+
+const CONTENT_WIDTH_PREF_KEY = 'dsh.conversation.contentWidth'
+const CONTENT_MIN_PX = 640
+const CONTENT_EDGE_BUDGET_PX = 176
+
+const SHELL_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const DUR_LEFT_COLLAPSE = 240
+const DUR_LEFT_EXPAND = 260
+const DUR_RIGHT_OPEN = 260
+const DUR_RIGHT_CLOSE = 240
+const DUR_MODE_EXPAND = 260
+const DUR_MODE_RESTORE = 240
+
+export interface BoxRect {
+  left: number
+  right: number
+  top: number
+  bottom: number
+  width: number
+  height: number
+}
+
+export interface ShellAnchorsSnapshot {
+  capturedAt: number
+  leftWasClosing: boolean
+  rightWasClosing: boolean
+  sidebarRect: BoxRect | null
+  centerRect: BoxRect | null
+  rightColRect: BoxRect | null
+  rightPanelRect: BoxRect | null
+  headerTitleRect: BoxRect | null
+  headerTabsRect: BoxRect | null
+  headerActionsRect: BoxRect | null
+  headerUtilsRect: BoxRect | null
+  headerCornerRect: BoxRect | null
+  chatFlowRect: BoxRect | null
+  composerCardRect: BoxRect | null
+  rightStripTabsRect: BoxRect | null
+  rightPaneBodyRect: BoxRect | null
+  infoPanelVisible: boolean
+}
+
+export interface ShellStateSnapshot {
+  sidebarCollapsed: boolean
+  sidebarDrawer: boolean
+  rightCollapsed: boolean
+  rightFullscreen: boolean
+  sidebarWidth: number
+  rightWidth: number
+  viewportWidth: number
+  activeSessionId: string | null
+  globalPanel: boolean
+  insetCard: boolean
+}
+
+function readRect(el: Element | null | undefined): BoxRect | null {
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null
+  const r = el.getBoundingClientRect()
+  if (!Number.isFinite(r.left) || !Number.isFinite(r.width)) return null
+  return {
+    left: r.left,
+    right: r.right,
+    top: r.top,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  }
+}
+
+function isVisibleRect(r: BoxRect | null): r is BoxRect {
+  return r !== null && r.width > 0.5 && r.height > 0.5
+}
+
+function centerX(r: BoxRect): number {
+  return r.left + r.width * 0.5
+}
+
+/** 对齐 macOS @2x Retina 物理像素（0.5 CSS px 步进），消除 0.5px 描边交界处的 1 物理像素跳变 */
+function roundPx(value: number): number {
+  const half = Math.round(value * 2) / 2
+  return Object.is(half, -0) ? 0 : half
+}
+
+function isHtmlEl(node: unknown): node is HTMLElement {
+  return (
+    typeof node === 'object'
+    && node !== null
+    && (node as Node).nodeType === 1
+  )
+}
+
+export function findRightCol(frame: HTMLElement): HTMLElement | null {
+  return frame.querySelector<HTMLElement>(':scope > [data-rightbar-col]') ?? null
+}
+
+export function findCenterCol(
+  frame: HTMLElement,
+  rightCol: HTMLElement | null = findRightCol(frame),
+): HTMLElement | null {
+  const prev = rightCol?.previousElementSibling
+  return isHtmlEl(prev) ? prev : null
+}
+
+export function findSidebarCol(
+  frame: HTMLElement,
+  centerCol: HTMLElement | null = findCenterCol(frame),
+): HTMLElement | null {
+  let cur = centerCol?.previousElementSibling ?? null
+  while (cur) {
+    if (
+      isHtmlEl(cur)
+      && !cur.hasAttribute('data-sidebar-mask')
+      && !cur.hasAttribute('data-shell-overlay')
+    ) {
+      return cur
+    }
+    cur = cur.previousElementSibling
+  }
+  const first = frame.firstElementChild
+  if (
+    isHtmlEl(first)
+    && !first.hasAttribute('data-sidebar-mask')
+    && !first.hasAttribute('data-shell-overlay')
+    && !first.hasAttribute('data-rightbar-col')
+    && first !== centerCol
+  ) {
+    return first
+  }
+  return null
+}
+
+function findActiveRightPanel(frame: HTMLElement): HTMLElement | null {
+  return (
+    frame.querySelector<HTMLElement>(
+      '[data-sidebar-right-session]:not([hidden]) [data-sidebar-right-panel]',
+    )
+    ?? frame.querySelector<HTMLElement>('[data-sidebar-right-panel]')
+    ?? null
+  )
+}
+
+function findChatFlowTarget(centerCol: HTMLElement | null): HTMLElement | null {
+  if (!centerCol) return null
+  const scroller = centerCol.querySelector<HTMLElement>('[data-conversation-scroll]')
+  if (scroller) {
+    const chatFlow =
+      scroller.querySelector<HTMLElement>('[data-chat-flow]')
+      ?? scroller.querySelector<HTMLElement>('[class*="_column"]')
+    if (chatFlow) return chatFlow
+  }
+  const content = centerCol.querySelector<HTMLElement>('[data-conversation-content]')
+  if (content) {
+    const hero = content.querySelector<HTMLElement>(
+      '[class*="_heroShell"], [class*="_hero"]',
+    )
+    if (hero) return hero
+  }
+  const globalMain = centerCol.querySelector<HTMLElement>('[data-global-panel] > *')
+  return globalMain ?? null
+}
+
+function findComposerCard(centerCol: HTMLElement | null): HTMLElement | null {
+  if (!centerCol) return null
+  return (
+    centerCol.querySelector<HTMLElement>(
+      '[data-composer-seat] [data-composer-card], [data-composer-seat] [class*="_card"]',
+    ) ?? null
+  )
+}
+
+function findComposerChildren(centerCol: HTMLElement | null): HTMLElement[] {
+  if (!centerCol) return []
+  const seat = centerCol.querySelector<HTMLElement>('[data-composer-seat]')
+  if (!seat) return []
+  return Array.from(seat.children).filter(isHtmlEl)
+}
+
+function findHeaderElements(centerCol: HTMLElement | null) {
+  const header = centerCol?.querySelector<HTMLElement>('[data-window-drag]') ?? null
+  if (!header) {
+    return {
+      title: null,
+      tabs: null,
+      actions: null,
+      utils: null,
+      corner: null,
+    }
+  }
+  return {
+    title: header.querySelector<HTMLElement>('[class*="_titleCluster"]') ?? null,
+    tabs: header.querySelector<HTMLElement>('[class*="_viewTabs"]') ?? null,
+    actions: header.querySelector<HTMLElement>('[class*="_headerActions"]') ?? null,
+    utils: header.querySelector<HTMLElement>('[class*="_headerUtilities"]') ?? null,
+    corner: header.querySelector<HTMLElement>('[class*="_headerCorner"]') ?? null,
+  }
+}
+
+function findRightInnerTargets(panelEl: HTMLElement | null) {
+  if (!panelEl) return { stripTabs: null, paneBody: null }
+  const stripTabs =
+    panelEl.querySelector<HTMLElement>('[data-dockkit-strip-tabs]') ?? null
+  const paneBody =
+    panelEl.querySelector<HTMLElement>(
+      '[data-dockkit-pane-active] [data-sidebar-right-tab] > *, [data-dockkit-pane] [data-sidebar-right-tab] > *',
+    ) ?? null
+  return { stripTabs, paneBody }
+}
+
+function findPinnedInfoPanel(doc: Document): HTMLElement | null {
+  const panel = doc.querySelector<HTMLElement>('.hs-info-panel')
+  if (!panel) return null
+  if (panel.style.visibility === 'hidden') return null
+  return panel
+}
+
+export function captureAnchors(
+  frame: HTMLElement,
+  doc: Document,
+  now = Date.now(),
+): ShellAnchorsSnapshot {
+  const rightCol = findRightCol(frame)
+  const centerCol = findCenterCol(frame, rightCol)
+  const sidebarCol = findSidebarCol(frame, centerCol)
+  const rightPanel = findActiveRightPanel(frame)
+  const hdr = findHeaderElements(centerCol)
+  const chatFlow = findChatFlowTarget(centerCol)
+  const composerCard = findComposerCard(centerCol)
+  const rightInner = findRightInnerTargets(rightPanel)
+  const infoPanel = findPinnedInfoPanel(doc)
+  const infoRect = readRect(infoPanel)
+
+  return {
+    capturedAt: now,
+    leftWasClosing: Boolean(
+      sidebarCol?.hasAttribute(LEFT_CLOSING_ATTR)
+      || sidebarCol?.hasAttribute(LEFT_EXPANDING_ATTR),
+    ),
+    rightWasClosing: Boolean(
+      rightCol?.hasAttribute(RIGHT_CLOSING_ATTR)
+      || rightCol?.hasAttribute(RIGHT_OPENING_ATTR),
+    ),
+    sidebarRect: readRect(sidebarCol),
+    centerRect: readRect(centerCol),
+    rightColRect: readRect(rightCol),
+    rightPanelRect: readRect(rightPanel),
+    headerTitleRect: readRect(hdr.title),
+    headerTabsRect: readRect(hdr.tabs),
+    headerActionsRect: readRect(hdr.actions),
+    headerUtilsRect: readRect(hdr.utils),
+    headerCornerRect: readRect(hdr.corner),
+    chatFlowRect: readRect(chatFlow),
+    composerCardRect: readRect(composerCard),
+    rightStripTabsRect: readRect(rightInner.stripTabs),
+    rightPaneBodyRect: readRect(rightInner.paneBody),
+    infoPanelVisible: isVisibleRect(infoRect),
+  }
+}
+
+/**
+ * 与宿主 `ConversationWidthControls` 同构预同步 `--dsh-conversation-column-width` 与 `--dsh-chat-user-width`：
+ * 保证在第 0 帧测量 `Last` 时正文宽度已处于终态，且后续同帧 `ResizeObserver` 因属性值未变直接短路跳过二次重排。
+ */
+export function preSyncConversationColumnWidth(
+  centerCol: HTMLElement | null,
+  doc: Document,
+): void {
+  if (!centerCol) return
+  const container = centerCol.querySelector<HTMLElement>('[data-conversation-content]')
+  if (!container) return
+  const target = container.parentElement ?? container
+  const column = container.offsetWidth
+  if (!(column > 0)) return
+
+  target.style.setProperty('--dsh-conversation-column-width', `${column}px`)
+
+  let preference: number | null = null
+  try {
+    const win = doc.defaultView ?? (typeof window !== 'undefined' ? window : null)
+    const raw = win?.localStorage?.getItem(CONTENT_WIDTH_PREF_KEY) ?? null
+    if (raw !== null) {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed) && parsed > 0) preference = parsed
+    }
+  } catch {
+    preference = null
+  }
+
+  if (preference !== null) {
+    const max = Math.max(CONTENT_MIN_PX, column - CONTENT_EDGE_BUDGET_PX)
+    const resolved = Math.min(Math.max(preference, CONTENT_MIN_PX), max)
+    target.style.setProperty('--dsh-chat-user-width', `${resolved}px`)
+  }
+}
+
+export class ShellMotionEngine {
+  private readonly doc: Document
+  private readonly onSettled?: () => void
+  private readonly animatedEls = new Set<HTMLElement>()
+  private readonly curtains = new Set<HTMLElement>()
+  private activeFlights = 0
+  private fsSettleTimer: ReturnType<typeof setTimeout> | null = null
+  private disposed = false
+
+  constructor(doc: Document, onSettled?: () => void) {
+    this.doc = doc
+    this.onSettled = onSettled
+  }
+
+  get isFlying(): boolean {
+    return this.activeFlights > 0
+  }
+
+  dispose(frame: HTMLElement | null): void {
+    this.disposed = true
+    this.cancelAll(frame)
+    if (frame) {
+      frame.removeAttribute(CARD_ATTR)
+      frame.removeAttribute(FS_SETTLED_ATTR)
+    }
+  }
+
+  syncRestingAttributes(frame: HTMLElement, state: ShellStateSnapshot): void {
+    if (this.disposed) return
+    if (state.insetCard) {
+      if (!frame.hasAttribute(CARD_ATTR)) frame.setAttribute(CARD_ATTR, '')
+    } else if (frame.hasAttribute(CARD_ATTR)) {
+      frame.removeAttribute(CARD_ATTR)
+    }
+
+    if (!this.isFlying) {
+      if (state.rightFullscreen && !state.rightCollapsed) {
+        if (!frame.hasAttribute(FS_SETTLED_ATTR)) frame.setAttribute(FS_SETTLED_ATTR, '')
+      } else if (frame.hasAttribute(FS_SETTLED_ATTR)) {
+        frame.removeAttribute(FS_SETTLED_ATTR)
+      }
+    }
+  }
+
+  cancelAll(frame: HTMLElement | null): void {
+    if (this.fsSettleTimer !== null) {
+      clearTimeout(this.fsSettleTimer)
+      this.fsSettleTimer = null
+    }
+    for (const el of Array.from(this.animatedEls)) {
+      cancelCompositorFlip(el)
+    }
+    this.animatedEls.clear()
+    for (const curtain of Array.from(this.curtains)) {
+      curtain.remove()
+    }
+    this.curtains.clear()
+    this.activeFlights = 0
+
+    if (!frame) return
+    frame.removeAttribute(FLIGHT_ATTR)
+    frame.removeAttribute(FS_EXITING_ATTR)
+
+    const rightCol = findRightCol(frame)
+    const centerCol = findCenterCol(frame, rightCol)
+    const sidebarCol = findSidebarCol(frame, centerCol)
+    const rightPanel = findActiveRightPanel(frame)
+
+    this.cleanSidebarCol(sidebarCol)
+    this.cleanCenterCol(centerCol)
+    this.cleanRightCol(rightCol, rightPanel)
+  }
+
+  private cleanSidebarCol(sidebarCol: HTMLElement | null): void {
+    if (!sidebarCol) return
+    sidebarCol.removeAttribute(LEFT_CLOSING_ATTR)
+    sidebarCol.removeAttribute(LEFT_EXPANDING_ATTR)
+    sidebarCol.style.removeProperty('width')
+    sidebarCol.style.removeProperty('z-index')
+    sidebarCol.style.removeProperty(LEFT_CLOSE_W_VAR)
+  }
+
+  private cleanCenterCol(centerCol: HTMLElement | null): void {
+    if (!centerCol) return
+    centerCol.removeAttribute(LEFT_EXPANDING_ATTR)
+    centerCol.removeAttribute(RIGHT_OPENING_ATTR)
+    centerCol.style.removeProperty(LEFT_DELTA_VAR)
+    centerCol.style.removeProperty(RIGHT_DELTA_VAR)
+    centerCol.style.removeProperty(CARD_BG_VAR)
+  }
+
+  private resolveCardFill(frame: HTMLElement): string {
+    try {
+      const win = this.doc.defaultView
+      const scrim = win?.getComputedStyle?.(frame)?.getPropertyValue?.('--hs-card-scrim')?.trim()
+      if (scrim) return scrim
+    } catch {
+      /* ignore */
+    }
+    return 'var(--dsw-alias-bg-base)'
+  }
+
+  private cleanRightCol(
+    rightCol: HTMLElement | null,
+    rightPanel: HTMLElement | null,
+  ): void {
+    if (rightCol) {
+      rightCol.removeAttribute(RIGHT_OPENING_ATTR)
+      rightCol.removeAttribute(RIGHT_CLOSING_ATTR)
+      rightCol.removeAttribute(RIGHT_CLOSING_FS_ATTR)
+      rightCol.style.removeProperty('width')
+      rightCol.style.removeProperty('z-index')
+    }
+    if (rightPanel && rightPanel.hasAttribute('data-dsh-sp-panel-lock')) {
+      const prevW = rightPanel.getAttribute('data-dsh-sp-prev-w') ?? ''
+      const prevMaxW = rightPanel.getAttribute('data-dsh-sp-prev-mw') ?? ''
+      rightPanel.removeAttribute('data-dsh-sp-panel-lock')
+      rightPanel.removeAttribute('data-dsh-sp-prev-w')
+      rightPanel.removeAttribute('data-dsh-sp-prev-mw')
+      if (prevW) rightPanel.style.width = prevW
+      else rightPanel.style.removeProperty('width')
+      if (prevMaxW) rightPanel.style.maxWidth = prevMaxW
+      else rightPanel.style.removeProperty('max-width')
+    }
+  }
+
+  private launch(
+    frame: HTMLElement,
+    el: HTMLElement | null | undefined,
+    keyframes: Keyframe[],
+    duration: number,
+    onDone?: (cancelled: boolean) => void,
+    easing = SHELL_EASING,
+    reducedKeyframes?: Keyframe[],
+  ): void {
+    if (!el || this.disposed) {
+      onDone?.(false)
+      return
+    }
+    this.activeFlights += 1
+    frame.setAttribute(FLIGHT_ATTR, '')
+    this.animatedEls.add(el)
+
+    let decremented = false
+    const finish = (cancelled: boolean) => {
+      if (decremented) return
+      decremented = true
+      this.animatedEls.delete(el)
+      this.activeFlights = Math.max(0, this.activeFlights - 1)
+      onDone?.(cancelled)
+      if (this.activeFlights === 0 && !this.disposed) {
+        frame.removeAttribute(FLIGHT_ATTR)
+        if (!cancelled) {
+          this.onSettled?.()
+        }
+      }
+    }
+
+    const handle = runCompositorFlip(el, {
+      keyframes,
+      duration,
+      easing,
+      reducedMotionKeyframes: reducedKeyframes,
+      onFinish: finish,
+    })
+    if (!handle.active) {
+      finish(false)
+    }
+  }
+
+  /**
+   * 执行离散布局切换的合成层 FLIP 编排（假定调用前已采集 `first` 并已取消上一轮未完飞行）。
+   */
+  runTransition(
+    frame: HTMLElement,
+    prev: ShellStateSnapshot,
+    curr: ShellStateSnapshot,
+    first: ShellAnchorsSnapshot,
+    fallbackSidebarW: number,
+    fallbackRightW: number,
+  ): void {
+    if (this.disposed) return
+
+    this.syncRestingAttributes(frame, curr)
+
+    if (prefersReducedMotion(this.doc)) {
+      this.syncRestingAttributes(frame, curr)
+      return
+    }
+
+    // 切换会话或切换全局主面板导致的右栏显隐属于上下文瞬切，直接一步到位不播侧滑残影
+    const sessionSwitched =
+      prev.activeSessionId !== null
+      && curr.activeSessionId !== null
+      && prev.activeSessionId !== curr.activeSessionId
+    const panelSwitched = prev.globalPanel !== curr.globalPanel
+
+    const rightCol = findRightCol(frame)
+    const centerCol = findCenterCol(frame, rightCol)
+    const sidebarCol = findSidebarCol(frame, centerCol)
+    const rightPanel = findActiveRightPanel(frame)
+
+    preSyncConversationColumnWidth(centerCol, this.doc)
+
+    const gap = curr.insetCard ? 6 : 0
+    const cardSep = curr.insetCard ? 0.5 : 0
+
+    // =========================================================================
+    // 场景 A：全屏工作台期间按 ⌘B / 点左上角切换左侧栏（态 2 <-> 态 3）
+    // =========================================================================
+    if (
+      !curr.rightCollapsed
+      && prev.rightFullscreen
+      && curr.rightFullscreen
+      && prev.sidebarCollapsed !== curr.sidebarCollapsed
+      && !curr.sidebarDrawer
+      && sidebarCol
+    ) {
+      frame.setAttribute(FS_SETTLED_ATTR, '')
+      if (curr.sidebarCollapsed) {
+        const sw = Math.max(180, Math.round(prev.sidebarWidth || fallbackSidebarW))
+        const liveRight = isVisibleRect(first.sidebarRect) ? first.sidebarRect.right : sw
+        const startTx = Math.min(0, Math.round(liveRight - sw))
+        sidebarCol.setAttribute(LEFT_CLOSING_ATTR, '')
+        sidebarCol.style.width = `${sw}px`
+        sidebarCol.style.setProperty(LEFT_CLOSE_W_VAR, `${sw}px`)
+        sidebarCol.style.zIndex = '42'
+        this.launch(
+          frame,
+          sidebarCol,
+          [
+            { transform: `translate3d(${startTx}px, 0, 0)` },
+            { transform: `translate3d(${-sw}px, 0, 0)` },
+          ],
+          DUR_LEFT_COLLAPSE,
+          () => this.cleanSidebarCol(sidebarCol),
+        )
+      } else {
+        const sw = Math.max(180, Math.round(curr.sidebarWidth || fallbackSidebarW))
+        const liveRight =
+          first.leftWasClosing && isVisibleRect(first.sidebarRect)
+            ? first.sidebarRect.right
+            : 0
+        const startTx = Math.min(0, Math.round(liveRight - sw))
+        sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
+        sidebarCol.style.zIndex = '42'
+        this.launch(
+          frame,
+          sidebarCol,
+          [
+            { transform: `translate3d(${startTx}px, 0, 0)` },
+            { transform: 'translate3d(0px, 0, 0)' },
+          ],
+          DUR_LEFT_EXPAND,
+          () => this.cleanSidebarCol(sidebarCol),
+        )
+      }
+      this.flipRightPanelInners(frame, rightPanel, first, curr.sidebarCollapsed ? DUR_LEFT_COLLAPSE : DUR_LEFT_EXPAND)
+      this.animateLeadingSeat(frame, curr.sidebarCollapsed)
+      return
+    }
+
+    if (sessionSwitched || panelSwitched) {
+      if (curr.sidebarCollapsed === prev.sidebarCollapsed) {
+        this.syncRestingAttributes(frame, curr)
+        return
+      }
+    }
+
+    // =========================================================================
+    // 场景 B：右侧工作台三态宽度切换（态 1 分栏 <-> 态 2/3 全屏，且开合未变）
+    // =========================================================================
+    if (
+      !prev.rightCollapsed
+      && !curr.rightCollapsed
+      && prev.rightFullscreen !== curr.rightFullscreen
+      && !sessionSwitched
+    ) {
+      if (curr.rightFullscreen) {
+        // 态 1 -> 态 2/3：保持底层 _centerCol 可见直至落定，防止左半屏闪黑
+        frame.removeAttribute(FS_SETTLED_ATTR)
+        const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
+        const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
+        const targetW = Math.max(0, winW - activeLeftW)
+        const prevPanelLeft = isVisibleRect(first.rightPanelRect)
+          ? first.rightPanelRect.left
+          : winW - Math.max(240, prev.rightWidth || fallbackRightW)
+        const panelLeftNow = activeLeftW
+        const deltaLeft = Math.max(0, Math.round(prevPanelLeft - panelLeftNow))
+        const radius = curr.insetCard ? 15 : 0
+
+        if (rightPanel && deltaLeft > 4) {
+          this.launch(
+            frame,
+            rightPanel,
+            [
+              {
+                clipPath: `inset(${gap}px ${gap}px ${gap}px ${deltaLeft}px round 0px ${radius}px ${radius}px 0px)`,
+              },
+              { clipPath: 'inset(0px 0px 0px 0px round 0px)' },
+            ],
+            DUR_MODE_EXPAND,
+            (cancelled) => {
+              if (!cancelled && !this.disposed && frame.hasAttribute('data-rightbar-fullscreen')) {
+                frame.setAttribute(FS_SETTLED_ATTR, '')
+              }
+            },
+          )
+          this.flipRightPanelInners(frame, rightPanel, first, DUR_MODE_EXPAND)
+          this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, DUR_MODE_EXPAND)
+        } else {
+          frame.setAttribute(FS_SETTLED_ATTR, '')
+        }
+      } else {
+        // 态 2/3 -> 态 1：立即恢复 _centerCol 可见，并用纯 translate3d 幕布从全屏左缘平滑收拢至分栏左界
+        frame.removeAttribute(FS_SETTLED_ATTR)
+        frame.setAttribute(FS_EXITING_ATTR, '')
+        const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
+        const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
+        const startLeft = isVisibleRect(first.rightPanelRect)
+          ? Math.max(activeLeftW, Math.round(first.rightPanelRect.left))
+          : activeLeftW
+        const rw = Math.max(240, Math.round(curr.rightWidth || fallbackRightW))
+        const endLeft = Math.max(startLeft, Math.round(winW - rw))
+        const deltaLeft = Math.max(0, endLeft - startLeft)
+
+        if (deltaLeft > 4) {
+          this.spawnFullscreenRestoreCurtain(
+            frame,
+            startLeft,
+            winW - gap - startLeft,
+            gap,
+            curr.insetCard ? 15 : 0,
+            deltaLeft,
+            DUR_MODE_RESTORE,
+            () => {
+              frame.removeAttribute(FS_EXITING_ATTR)
+            },
+          )
+          this.flipRightPanelInners(frame, rightPanel, first, DUR_MODE_RESTORE)
+          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, DUR_MODE_RESTORE)
+        } else {
+          frame.removeAttribute(FS_EXITING_ATTR)
+        }
+      }
+      return
+    }
+
+    let centerDuration = DUR_LEFT_EXPAND
+    let shouldFlipCenter = false
+
+    // =========================================================================
+    // 场景 C：左侧栏展开 / 收起（常规非全屏态）
+    // =========================================================================
+    if (
+      prev.sidebarCollapsed !== curr.sidebarCollapsed
+      && !curr.sidebarDrawer
+      && !prev.sidebarDrawer
+      && sidebarCol
+    ) {
+      const lastCenterRect = readRect(centerCol)
+      if (curr.sidebarCollapsed) {
+        // 收起左侧栏：280px -> 0px
+        const sw = Math.max(180, Math.round(prev.sidebarWidth || fallbackSidebarW))
+        const startBorderX = isVisibleRect(first.sidebarRect)
+          ? first.sidebarRect.right + cardSep
+          : (first.centerRect?.left ?? sw + cardSep)
+        const endBorderX = lastCenterRect?.left ?? gap
+        const startTx = roundPx(startBorderX - (sw + cardSep))
+        const endTx = roundPx(endBorderX - (sw + cardSep))
+
+        sidebarCol.setAttribute(LEFT_CLOSING_ATTR, '')
+        sidebarCol.style.width = `${sw}px`
+        sidebarCol.style.setProperty(LEFT_CLOSE_W_VAR, `${sw}px`)
+        this.launch(
+          frame,
+          sidebarCol,
+          [
+            { transform: `translate3d(${startTx}px, 0, 0)` },
+            { transform: `translate3d(${endTx}px, 0, 0)` },
+          ],
+          DUR_LEFT_COLLAPSE,
+          () => this.cleanSidebarCol(sidebarCol),
+        )
+        const innerRoot = sidebarCol.firstElementChild
+        if (isHtmlEl(innerRoot)) {
+          this.launch(
+            frame,
+            innerRoot,
+            [
+              { opacity: 1, offset: 0, easing: 'linear' },
+              { opacity: 1, offset: 0.45, easing: 'ease-out' },
+              { opacity: 0, offset: 1 },
+            ],
+            DUR_LEFT_COLLAPSE,
+            undefined,
+            'linear',
+          )
+        }
+        this.animateLeadingSeat(frame, true)
+        centerDuration = DUR_LEFT_COLLAPSE
+        shouldFlipCenter = true
+      } else {
+        // 展开左侧栏：0px -> 280px
+        const sw = Math.max(180, Math.round(curr.sidebarWidth || fallbackSidebarW))
+        const startBorderX =
+          first.leftWasClosing && isVisibleRect(first.sidebarRect)
+            ? first.sidebarRect.right + cardSep
+            : (first.centerRect?.left ?? gap)
+        const endBorderX = lastCenterRect?.left ?? sw + cardSep
+        const deltaL = Math.max(0, roundPx(endBorderX - startBorderX))
+
+        if (deltaL > 2) {
+          sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
+          if (centerCol) {
+            centerCol.setAttribute(LEFT_EXPANDING_ATTR, '')
+            centerCol.style.setProperty(LEFT_DELTA_VAR, `${deltaL}px`)
+            centerCol.style.setProperty(CARD_BG_VAR, this.resolveCardFill(frame))
+          }
+          this.launch(
+            frame,
+            sidebarCol,
+            [
+              { transform: `translate3d(${-deltaL}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            DUR_LEFT_EXPAND,
+            () => {
+              this.cleanSidebarCol(sidebarCol)
+              if (centerCol) {
+                centerCol.removeAttribute(LEFT_EXPANDING_ATTR)
+                centerCol.style.removeProperty(LEFT_DELTA_VAR)
+                centerCol.style.removeProperty(CARD_BG_VAR)
+              }
+            },
+          )
+        }
+        centerDuration = DUR_LEFT_EXPAND
+        shouldFlipCenter = true
+      }
+    }
+
+    // =========================================================================
+    // 场景 D：右侧工作台打开 / 关闭（含分栏态与直接全屏态）
+    // =========================================================================
+    if (prev.rightCollapsed !== curr.rightCollapsed && !sessionSwitched) {
+      const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
+      if (!curr.rightCollapsed) {
+        // 打开右侧工作台
+        if (curr.rightFullscreen) {
+          frame.removeAttribute(FS_SETTLED_ATTR)
+          const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
+          const targetW = Math.max(240, Math.round(winW - activeLeftW))
+          const startTx =
+            first.rightWasClosing && isVisibleRect(first.rightPanelRect)
+              ? Math.max(0, Math.round(first.rightPanelRect.left - activeLeftW))
+              : targetW
+          if (rightPanel) {
+            this.launch(
+              frame,
+              rightPanel,
+              [
+                { transform: `translate3d(${startTx}px, 0, 0)` },
+                { transform: 'translate3d(0px, 0, 0)' },
+              ],
+              DUR_RIGHT_OPEN,
+              (cancelled) => {
+                if (!cancelled && !this.disposed && frame.hasAttribute('data-rightbar-fullscreen')) {
+                  frame.setAttribute(FS_SETTLED_ATTR, '')
+                }
+              },
+            )
+            this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, DUR_RIGHT_OPEN)
+          }
+        } else if (rightCol && rightPanel) {
+          const rw = Math.max(240, Math.round(curr.rightWidth || fallbackRightW))
+          const rightBoxW = Math.max(180, rw - gap)
+          const lastRightColRect = readRect(rightCol)
+          const lastPanelRect = readRect(rightPanel)
+          const colRight = lastRightColRect?.right ?? winW - gap
+          const panelRestLeft = lastPanelRect?.left ?? colRight - rw
+          const wasVisibleMidFlight =
+            first.rightWasClosing
+            && isVisibleRect(first.rightPanelRect)
+            && first.rightPanelRect.left < colRight - 1
+          const startTx = wasVisibleMidFlight
+            ? Math.max(0, Math.min(rw, Math.round(first.rightPanelRect!.left - panelRestLeft)))
+            : Math.max(rightBoxW, Math.round(colRight - panelRestLeft))
+
+          rightCol.setAttribute(RIGHT_OPENING_ATTR, '')
+          if (centerCol) {
+            centerCol.setAttribute(RIGHT_OPENING_ATTR, '')
+            centerCol.style.setProperty(RIGHT_DELTA_VAR, `${rightBoxW}px`)
+            centerCol.style.setProperty(CARD_BG_VAR, this.resolveCardFill(frame))
+          }
+          this.launch(
+            frame,
+            rightPanel,
+            [
+              { transform: `translate3d(${startTx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            DUR_RIGHT_OPEN,
+            () => {
+              rightCol.removeAttribute(RIGHT_OPENING_ATTR)
+              if (centerCol) {
+                centerCol.removeAttribute(RIGHT_OPENING_ATTR)
+                centerCol.style.removeProperty(RIGHT_DELTA_VAR)
+                centerCol.style.removeProperty(CARD_BG_VAR)
+              }
+            },
+          )
+          centerDuration = DUR_RIGHT_OPEN
+          shouldFlipCenter = true
+        }
+      } else {
+        // 关闭右侧工作台
+        frame.removeAttribute(FS_SETTLED_ATTR)
+        if (prev.rightFullscreen && rightCol && rightPanel) {
+          const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
+          const fsW = Math.max(240, Math.round(winW - activeLeftW))
+          const livePanelLeft = isVisibleRect(first.rightPanelRect)
+            ? first.rightPanelRect.left
+            : activeLeftW
+          const startTx = Math.max(0, Math.round(livePanelLeft - activeLeftW))
+
+          rightCol.setAttribute(RIGHT_CLOSING_ATTR, '')
+          rightCol.setAttribute(RIGHT_CLOSING_FS_ATTR, '')
+          rightCol.style.width = `${fsW}px`
+          this.lockPanelWidth(rightPanel, `${fsW}px`, `${fsW}px`)
+          this.launch(
+            frame,
+            rightPanel,
+            [
+              { transform: `translate3d(${startTx}px, 0, 0)` },
+              { transform: `translate3d(${fsW + 2}px, 0, 0)` },
+            ],
+            DUR_RIGHT_CLOSE,
+            () => this.cleanRightCol(rightCol, rightPanel),
+          )
+          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, DUR_RIGHT_CLOSE)
+        } else if (rightCol && rightPanel) {
+          const rw = Math.max(240, Math.round(prev.rightWidth || fallbackRightW))
+          const rightBoxW = Math.max(180, rw - gap)
+
+          rightCol.setAttribute(RIGHT_CLOSING_ATTR, '')
+          rightCol.style.width = `${rightBoxW}px`
+          this.lockPanelWidth(rightPanel, `${rw}px`)
+
+          const closeColRect = readRect(rightCol)
+          const basePanelRect = readRect(rightPanel)
+          const colRight = closeColRect?.right ?? winW - gap
+          const panelBaseLeft = basePanelRect?.left ?? colRight - rw
+          const startTx = isVisibleRect(first.rightPanelRect)
+            ? Math.max(0, Math.min(rw, Math.round(first.rightPanelRect.left - panelBaseLeft)))
+            : 0
+          const endTx = Math.max(rw, Math.ceil(colRight - panelBaseLeft)) + 2
+
+          this.launch(
+            frame,
+            rightPanel,
+            [
+              { transform: `translate3d(${startTx}px, 0, 0)` },
+              { transform: `translate3d(${endTx}px, 0, 0)` },
+            ],
+            DUR_RIGHT_CLOSE,
+            () => this.cleanRightCol(rightCol, rightPanel),
+          )
+          centerDuration = DUR_RIGHT_CLOSE
+          shouldFlipCenter = true
+        }
+      }
+    }
+
+    if (shouldFlipCenter && centerCol) {
+      this.flipCenterSubtrees(frame, centerCol, first, centerDuration)
+    }
+  }
+
+  private lockPanelWidth(panel: HTMLElement, width: string, maxWidth?: string): void {
+    if (!panel.hasAttribute('data-dsh-sp-panel-lock')) {
+      panel.setAttribute('data-dsh-sp-panel-lock', '')
+      panel.setAttribute('data-dsh-sp-prev-w', panel.style.width || '')
+      panel.setAttribute('data-dsh-sp-prev-mw', panel.style.maxWidth || '')
+    }
+    panel.style.width = width
+    if (maxWidth !== undefined) {
+      panel.style.maxWidth = maxWidth
+    }
+  }
+
+  private spawnFullscreenRestoreCurtain(
+    frame: HTMLElement,
+    leftPx: number,
+    widthPx: number,
+    gapPx: number,
+    radiusPx: number,
+    deltaLeftPx: number,
+    duration: number,
+    onDone: () => void,
+  ): void {
+    const mask = this.doc.createElement('div')
+    mask.className = 'dsh-sp-fs-curtain-mask'
+    mask.setAttribute('aria-hidden', 'true')
+    mask.style.left = `${leftPx}px`
+    mask.style.width = `${Math.max(0, widthPx)}px`
+    mask.style.top = `${gapPx}px`
+    mask.style.bottom = `${gapPx}px`
+    mask.style.borderRadius = radiusPx > 0 ? `0 ${radiusPx}px ${radiusPx}px 0` : '0'
+
+    const sheet = this.doc.createElement('div')
+    sheet.className = 'dsh-sp-fs-curtain-sheet'
+    mask.appendChild(sheet)
+    frame.appendChild(mask)
+    this.curtains.add(mask)
+
+    this.launch(
+      frame,
+      sheet,
+      [
+        { transform: 'translate3d(0px, 0, 0)' },
+        { transform: `translate3d(${deltaLeftPx}px, 0, 0)` },
+      ],
+      duration,
+      () => {
+        this.curtains.delete(mask)
+        mask.remove()
+        onDone()
+      },
+    )
+  }
+
+  private animateLeadingSeat(frame: HTMLElement, appearing: boolean): void {
+    if (!appearing) return
+    const leading = frame.querySelector<HTMLElement>(':scope > [data-shell-leading]')
+    if (!leading) return
+    this.launch(
+      frame,
+      leading,
+      [
+        { opacity: 0, transform: 'translate3d(-10px, 0, 0)' },
+        { opacity: 1, transform: 'translate3d(0px, 0, 0)' },
+      ],
+      DUR_LEFT_COLLAPSE,
+    )
+  }
+
+  private parallaxCenterUnderFullscreen(
+    frame: HTMLElement,
+    centerCol: HTMLElement | null,
+    fromX: number,
+    toX: number,
+    duration: number,
+  ): void {
+    if (!centerCol) return
+    const chatFlow = findChatFlowTarget(centerCol)
+    if (chatFlow) {
+      this.launch(
+        frame,
+        chatFlow,
+        [
+          { transform: `translate3d(${fromX}px, 0, 0)` },
+          { transform: `translate3d(${toX}px, 0, 0)` },
+        ],
+        duration,
+      )
+    }
+    for (const child of findComposerChildren(centerCol)) {
+      this.launch(
+        frame,
+        child,
+        [
+          { transform: `translate3d(${fromX}px, 0, 0)` },
+          { transform: `translate3d(${toX}px, 0, 0)` },
+        ],
+        duration,
+      )
+    }
+  }
+
+  private flipRightPanelInners(
+    frame: HTMLElement,
+    rightPanel: HTMLElement | null,
+    first: ShellAnchorsSnapshot,
+    duration: number,
+  ): void {
+    const { stripTabs, paneBody } = findRightInnerTargets(rightPanel)
+    if (stripTabs && isVisibleRect(first.rightStripTabsRect)) {
+      const last = readRect(stripTabs)
+      if (isVisibleRect(last)) {
+        const dx = Math.round(first.rightStripTabsRect.left - last.left)
+        if (Math.abs(dx) > 1.5) {
+          this.launch(
+            frame,
+            stripTabs,
+            [
+              { transform: `translate3d(${dx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            duration,
+          )
+        }
+      }
+    }
+    if (paneBody && isVisibleRect(first.rightPaneBodyRect)) {
+      const last = readRect(paneBody)
+      if (isVisibleRect(last)) {
+        const dx = Math.round(centerX(first.rightPaneBodyRect) - centerX(last))
+        if (Math.abs(dx) > 1.5) {
+          this.launch(
+            frame,
+            paneBody,
+            [
+              { transform: `translate3d(${dx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            duration,
+          )
+        }
+      }
+    }
+  }
+
+  private flipCenterSubtrees(
+    frame: HTMLElement,
+    centerCol: HTMLElement,
+    first: ShellAnchorsSnapshot,
+    duration: number,
+  ): void {
+    const hdr = findHeaderElements(centerCol)
+    this.flipElementLeft(frame, hdr.title, first.headerTitleRect, duration)
+    this.flipElementLeft(frame, hdr.tabs, first.headerTabsRect, duration)
+    this.flipElementLeft(frame, hdr.actions, first.headerActionsRect, duration)
+    this.flipElementLeft(frame, hdr.utils, first.headerUtilsRect, duration)
+
+    if (hdr.corner) {
+      const lastCorner = readRect(hdr.corner)
+      if (isVisibleRect(lastCorner)) {
+        if (isVisibleRect(first.headerCornerRect)) {
+          this.flipElementLeft(frame, hdr.corner, first.headerCornerRect, duration)
+        } else {
+          this.launch(
+            frame,
+            hdr.corner,
+            [
+              { opacity: 0, transform: 'translate3d(8px, 0, 0)' },
+              { opacity: 1, transform: 'translate3d(0px, 0, 0)' },
+            ],
+            duration,
+          )
+        }
+      }
+    }
+
+    const chatFlow = findChatFlowTarget(centerCol)
+    if (chatFlow && isVisibleRect(first.chatFlowRect)) {
+      const lastChat = readRect(chatFlow)
+      if (isVisibleRect(lastChat)) {
+        const dx = Math.round(centerX(first.chatFlowRect) - centerX(lastChat))
+        if (Math.abs(dx) > 1.5) {
+          this.launch(
+            frame,
+            chatFlow,
+            [
+              { transform: `translate3d(${dx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            duration,
+          )
+        }
+      }
+    }
+
+    const composerCard = findComposerCard(centerCol)
+    const composerChildren = findComposerChildren(centerCol)
+    if (composerCard && composerChildren.length > 0 && isVisibleRect(first.composerCardRect)) {
+      const lastCard = readRect(composerCard)
+      if (isVisibleRect(lastCard)) {
+        const dx = Math.round(centerX(first.composerCardRect) - centerX(lastCard))
+        if (Math.abs(dx) > 1.5) {
+          for (const child of composerChildren) {
+            this.launch(
+              frame,
+              child,
+              [
+                { transform: `translate3d(${dx}px, 0, 0)` },
+                { transform: 'translate3d(0px, 0, 0)' },
+              ],
+              duration,
+            )
+          }
+        }
+      }
+    }
+
+    // 若关闭右栏时常驻「对话信息」面板（.hs-info-panel）恢复现身，令其随右栏退场同步轻盈滑入
+    const infoPanel = findPinnedInfoPanel(this.doc)
+    const infoRect = readRect(infoPanel)
+    if (infoPanel && isVisibleRect(infoRect) && !first.infoPanelVisible) {
+      this.launch(
+        frame,
+        infoPanel,
+        [
+          { opacity: 0, transform: 'translate3d(20px, 0, 0)' },
+          { opacity: 1, transform: 'translate3d(0px, 0, 0)' },
+        ],
+        duration,
+      )
+    }
+  }
+
+  private flipElementLeft(
+    frame: HTMLElement,
+    el: HTMLElement | null,
+    firstRect: BoxRect | null,
+    duration: number,
+  ): void {
+    if (!el || !isVisibleRect(firstRect)) return
+    const lastRect = readRect(el)
+    if (!isVisibleRect(lastRect)) return
+    const dx = Math.round(firstRect.left - lastRect.left)
+    if (Math.abs(dx) <= 1.5) return
+    this.launch(
+      frame,
+      el,
+      [
+        { transform: `translate3d(${dx}px, 0, 0)` },
+        { transform: 'translate3d(0px, 0, 0)' },
+      ],
+      duration,
+    )
+  }
+}
