@@ -1,5 +1,5 @@
 /**
- * @kewen/dsh-sidebar-plus Client Plugin (v0.2.0)
+ * @kewen/dsh-sidebar-plus Client Plugin (v0.2.4)
  * macOS 三栏壳层合成层动效与三态工作台引擎（左侧栏开合 / 分栏伴生 / 宽幅工作台 / 极致沉浸）
  *
  * 实现要点：
@@ -23,6 +23,7 @@ import {
   findSidebarCol,
   FLIGHT_ATTR,
   FS_EXITING_ATTR,
+  FS_LEFT_EXPANDING_ATTR,
   FS_SETTLED_ATTR,
   LAST_SIDEBAR_W_VAR,
   LEFT_CLOSE_W_VAR,
@@ -33,6 +34,8 @@ import {
   RIGHT_CLOSING_FS_ATTR,
   RIGHT_DELTA_VAR,
   RIGHT_OPENING_ATTR,
+  SCROLL_PAD_L_VAR,
+  SCROLL_PAD_R_VAR,
   ShellMotionEngine,
   type ShellAnchorsSnapshot,
   type ShellStateSnapshot,
@@ -110,15 +113,29 @@ ${COMP} {
   ${LEFT_CLOSE_W_VAR}: 280px;
   ${LAST_SIDEBAR_W_VAR}: 280px;
   ${RIGHT_DELTA_VAR}: 0px;
+  ${SCROLL_PAD_L_VAR}: 0px;
+  ${SCROLL_PAD_R_VAR}: 0px;
   ${CARD_BG_VAR}: var(--dsw-alias-bg-base);
 }
 
-/* ========== 1. 遮罩与免后台重排：全屏面板落定后隐藏底层聊天流并启用 content-visibility ========== */
+/* 隔离主区内部 sticky 输入框座（z-index: 9），防止其逃逸至根层叠上下文穿透全屏工作台面板 */
+${CF} > ${SEL.center} {
+  isolation: isolate;
+}
+${CF}[data-rightbar-fullscreen] ${SEL.panel} {
+  z-index: 40 !important;
+}
+${CF}[${FLIGHT_ATTR}] [data-dockkit-strip-chrome] {
+  position: relative;
+  z-index: 2;
+  background: var(--dsw-alias-bg-base);
+}
+
+/* ========== 1. 遮罩：全屏面板落定后隐藏底层聊天区（保留精确 scrollTop 几何避免退出全屏时滚动跳位） ========== */
 ${F}[data-rightbar-fullscreen]:not([${FLIGHT_ATTR}]):has(${P}) > ${SEL.center},
 ${F}[${FS_SETTLED_ATTR}]:has(${P}) > ${SEL.center} {
   visibility: hidden !important;
-  content-visibility: hidden !important;
-  contain-intrinsic-size: auto 1000px;
+  pointer-events: none !important;
 }
 
 /* ========== 2. 布局：全屏面板让出左侧栏 ========== */
@@ -190,6 +207,31 @@ ${CF}:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_EXPANDING_ATTR}] {
 ${CF}:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_EXPANDING_ATTR}] > :first-child {
   overflow: hidden !important;
 }
+${CF}[data-rightbar-fullscreen]:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_CLOSING_ATTR}],
+${CF}[data-rightbar-fullscreen]:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_EXPANDING_ATTR}] {
+  z-index: 42 !important;
+  border-right: 0.5px solid var(--dsw-alias-border-l3) !important;
+}
+/* 极致沉浸 -> 宽幅全屏（⌘B 展开左侧栏）：放开全屏面板左侧裁剪并向左铺平底色，消除侧栏滑入途中的暗色裂隙与标签截断 */
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P},
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P} [data-dockkit-host="dock"][data-dockkit-column="0"],
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P} [data-dockkit-pane],
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P} [data-dockkit-pane] > :has([data-dockkit-strip]),
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P} [data-dockkit-pane] > :not(:has([data-dockkit-strip])):has([class*="_guide"]),
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P} [data-sidebar-right-tab] {
+  overflow: visible !important;
+}
+${CF}[${FS_LEFT_EXPANDING_ATTR}] ${P}::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(${LAST_SIDEBAR_W_VAR}, 280px));
+  width: calc(var(${LAST_SIDEBAR_W_VAR}, 280px) + 2px);
+  background: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  z-index: -1;
+}
 
 /* Inset 圆角卡片模式下：左侧栏右缘携带 15px 同心凹角遮罩帽，使主区左圆角随 translate3d 丝滑平移零重绘 */
 ${CF}[${CARD_ATTR}]:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_CLOSING_ATTR}]::after,
@@ -207,16 +249,34 @@ ${CF}[${CARD_ATTR}]:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_EXPANDING
   pointer-events: none;
 }
 
-/* 左侧栏展开期间：主区卡片底色向左无排版延伸覆盖待揭开区间，由滑入的左侧栏自然遮蔽推进 */
+/* 左侧栏展开期间：主区卡片底色与标题栏/滚动裁剪盒等量向左无排版延伸覆盖待揭开区间，由滑入的左侧栏自然遮蔽推进 */
 ${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] {
   position: relative !important;
   isolation: isolate;
+  overflow: visible !important;
   border-top-left-radius: 0 !important; /* dsh-allow-corner */
   border-bottom-left-radius: 0 !important; /* dsh-allow-corner */
 }
+${CF}[${CARD_ATTR}]:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] {
+  box-shadow: 0.5px 0 0 0 var(--dsw-alias-border-l3), 0 -0.5px 0 0 var(--dsw-alias-border-l3), 0 0.5px 0 0 var(--dsw-alias-border-l3) !important;
+}
+${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] [data-phase="active"],
 ${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] [data-conversation-content] {
+  overflow: visible !important;
   border-top-left-radius: 0 !important; /* dsh-allow-corner */
   border-bottom-left-radius: 0 !important; /* dsh-allow-corner */
+}
+${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] [data-window-drag] {
+  margin-left: calc(-1 * var(${LEFT_DELTA_VAR}, 0px)) !important;
+  padding-left: calc(20px + var(${LEFT_DELTA_VAR}, 0px)) !important;
+}
+${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) {
+  margin-left: calc(-1 * var(${LEFT_DELTA_VAR}, 0px)) !important;
+  padding-left: calc(var(${SCROLL_PAD_L_VAR}, 0px) + var(${LEFT_DELTA_VAR}, 0px)) !important;
+  overflow-x: hidden !important;
+}
+${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}] [data-conversation-scroll] [class*="_scroll"] {
+  overflow-x: visible !important;
 }
 ${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}]::before {
   content: "";
@@ -226,8 +286,8 @@ ${CF}:not([data-sidebar-drawer]) > ${SEL.center}[${LEFT_EXPANDING_ATTR}]::before
   left: calc(-1 * var(${LEFT_DELTA_VAR}, 0px));
   width: calc(var(${LEFT_DELTA_VAR}, 0px) + 2px);
   background: var(${CARD_BG_VAR}, var(--dsw-alias-bg-base));
-  box-shadow: 0 0 0 0.5px var(--dsw-alias-border-l3);
-  clip-path: inset(-2px 0px -2px -2px);
+  box-shadow: 0 -0.5px 0 0 var(--dsw-alias-border-l3), 0 0.5px 0 0 var(--dsw-alias-border-l3);
+  clip-path: inset(-2px 0px -2px 0px);
   pointer-events: none;
   z-index: -1;
 }
@@ -237,14 +297,51 @@ ${CF}[${CARD_ATTR}]:not([data-rightbar-collapsed]):not([data-rightbar-fullscreen
 ${COMP}[data-hs-active]:not([data-fullscreen]) ${SEL.frame}:not([data-rightbar-collapsed]):not([data-rightbar-fullscreen]):not([${FS_EXITING_ATTR}]) > ${SEL.rightCol} {
   overflow: clip !important;
 }
+
+/* 全屏 -> 分栏收拢飞行态：锁定右栏为全屏宽度圆角视口，由内部 panel 纯 translate3d 丝滑向右收拢 */
 ${CF}[${FS_EXITING_ATTR}] > ${SEL.rightCol} {
-  z-index: 16 !important;
+  position: absolute !important;
+  top: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  margin: 0 !important;
+  overflow: clip !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  z-index: 30 !important;
+  pointer-events: none !important;
+}
+${CF}[${CARD_ATTR}][${FS_EXITING_ATTR}] > ${SEL.rightCol} {
+  top: 6px !important;
+  right: 6px !important;
+  bottom: 6px !important;
+  border-radius: 0 15px 15px 0 !important; /* dsh-allow-corner */
+  corner-shape: round !important; /* dsh-allow-corner */
 }
 
-/* 右侧栏打开期间：主区卡片底色向右无排版延伸填平交界，消除网格与面板滑行间的黑缝 */
+/* 右侧栏打开期间：主区卡片底色与滚动裁剪盒等量向右延展（内边距同步补偿保持终态列宽 0 重排），彻底消除正文右侧腰斩截断与悬空滚动条 */
 ${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] {
   position: relative !important;
   isolation: isolate;
+  overflow: visible !important;
+}
+${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] [data-phase="active"],
+${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] [data-conversation-content] {
+  overflow: visible !important;
+  border-top-right-radius: 0 !important; /* dsh-allow-corner */
+  border-bottom-right-radius: 0 !important; /* dsh-allow-corner */
+}
+${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] [data-window-drag] {
+  margin-right: calc(-1 * var(${RIGHT_DELTA_VAR}, 0px)) !important;
+  padding-right: calc(28px + var(${RIGHT_DELTA_VAR}, 0px)) !important;
+}
+${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) {
+  margin-right: calc(2px - var(${RIGHT_DELTA_VAR}, 0px)) !important;
+  padding-right: calc(var(${SCROLL_PAD_R_VAR}, 0px) + var(${RIGHT_DELTA_VAR}, 0px)) !important;
+  overflow-x: hidden !important;
+}
+${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}] [data-conversation-scroll] [class*="_scroll"] {
+  overflow-x: visible !important;
 }
 ${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}]::after {
   content: "";
@@ -266,10 +363,10 @@ ${CF}[${CARD_ATTR}] > ${SEL.center}[${RIGHT_OPENING_ATTR}]::after {
 ${CF} > ${SEL.rightCol}[${RIGHT_OPENING_ATTR}] {
   background: transparent !important;
   box-shadow: none !important;
-  z-index: 16 !important;
+  z-index: 20 !important;
 }
 
-/* 右侧栏关闭滑出态：脱离 0px 网格轨道并保持内部 dock 宿主可见，由外层 panel 合成层平滑滑出右缘 */
+/* 右侧栏关闭滑出态：脱离 0px 网格轨道并压在常驻「对话信息」面板之上滑出，消除重影叠字 */
 ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}] {
   position: absolute !important;
   top: 0 !important;
@@ -279,8 +376,11 @@ ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}] {
   overflow: clip !important;
   background: transparent !important;
   box-shadow: none !important;
-  z-index: 16 !important;
+  z-index: 20 !important;
   pointer-events: none !important;
+}
+${COMP}:has([data-rightbar-col][${RIGHT_CLOSING_ATTR}]) .hs-info-panel {
+  z-index: 12 !important;
 }
 ${CF}[${CARD_ATTR}] > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}]:not([${RIGHT_CLOSING_FS_ATTR}]) {
   top: 6px !important;
@@ -297,22 +397,6 @@ ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}] [data-dockkit-empty],
 ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}] [data-dockkit-divider] {
   transform: none !important;
   visibility: visible !important;
-}
-
-/* 全屏 -> 分栏收拢过渡幕布（纯 GPU translate3d，零 clip-path 重绘） */
-.dsh-sp-fs-curtain-mask {
-  position: absolute;
-  overflow: clip;
-  pointer-events: none;
-  z-index: 15;
-  corner-shape: round; /* dsh-allow-corner */
-}
-.dsh-sp-fs-curtain-sheet {
-  width: 100%;
-  height: 100%;
-  background: var(--dsw-alias-bg-base);
-  border-left: 0.5px solid var(--dsw-alias-border-l3);
-  box-sizing: border-box;
 }
 
 /* ========== 3. Chrome：dockkit column-0 的 inline-start 避让 ========== */

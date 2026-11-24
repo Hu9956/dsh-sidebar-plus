@@ -281,6 +281,7 @@ describe('@kewen/dsh-sidebar-plus', () => {
                 </div>
                 <div id="convContent" data-conversation-content>
                   <div data-conversation-scroll>
+                    <div id="turnRailSlot" class="_slot"><nav id="turnRailNav" class="_4if9eW_frame"></nav></div>
                     <div id="chatFlow" data-chat-flow>Messages</div>
                     <div data-composer-seat>
                       <div id="compStack"><div id="compCard" data-composer-card>Input</div></div>
@@ -294,7 +295,8 @@ describe('@kewen/dsh-sidebar-plus', () => {
                 <div id="rightPanel" data-sidebar-right-panel="push" style="width: 600px">
                   <div data-dockkit-host="dock" data-dockkit-column="0">
                     <div id="stripTabs" data-dockkit-strip-tabs>Tab</div>
-                    <div data-dockkit-pane-active><div data-sidebar-right-tab="t1"><div id="guideBody">Guide</div></div></div>
+                    <div id="stripChrome" data-dockkit-strip-chrome><button>FS</button></div>
+                    <div data-dockkit-pane-active><div data-sidebar-right-tab="t1"><div id="guideBody" class="_guide">Guide</div></div></div>
                   </div>
                 </div>
               </div>
@@ -313,11 +315,14 @@ describe('@kewen/dsh-sidebar-plus', () => {
       const sidebarCol = doc.getElementById('sidebarCol')!
       const centerCol = doc.getElementById('centerCol')!
       const convContent = doc.getElementById('convContent')!
+      const turnRailSlot = doc.getElementById('turnRailSlot')!
+      const turnRailNav = doc.getElementById('turnRailNav')!
       const chatFlow = doc.getElementById('chatFlow')!
       const compCard = doc.getElementById('compCard')!
       const rightCol = doc.getElementById('rightCol')!
       const rightPanel = doc.getElementById('rightPanel')!
       const stripTabs = doc.getElementById('stripTabs')!
+      const stripChrome = doc.getElementById('stripChrome')!
       const guideBody = doc.getElementById('guideBody')!
 
       let sidebarW = 280
@@ -343,6 +348,10 @@ describe('@kewen/dsh-sidebar-plus', () => {
         configurable: true,
         get: () => centerCol.getBoundingClientRect().width,
       })
+      turnRailNav.getBoundingClientRect = () => {
+        const c = centerCol.getBoundingClientRect()
+        return c.width > 900 ? rect(c.left + 12, 320, 28, 180) : rect(0, 0, 0, 0)
+      }
       chatFlow.getBoundingClientRect = () => {
         const c = centerCol.getBoundingClientRect()
         const w = Math.min(760, c.width - 64)
@@ -400,6 +409,9 @@ describe('@kewen/dsh-sidebar-plus', () => {
       assert.equal(collapseAnim.keyframes[1]?.transform, 'translate3d(-274.5px, 0, 0)')
       const chatAnim = waapi.records.find((r) => r.el === chatFlow && !r.cancelled)
       assert.ok(chatAnim, 'chatFlow FLIP glide started simultaneously')
+      const railAnim = waapi.records.find((r) => r.el === turnRailSlot && !r.cancelled)
+      assert.ok(railAnim, 'TurnNavigator outer .slot FLIP glide started simultaneously')
+      assert.equal(railAnim.keyframes[0]?.transform, 'translate3d(274.5px, 0, 0)')
       assert.equal(
         convContent.parentElement?.style.getPropertyValue('--dsh-conversation-column-width'),
         '1588px',
@@ -449,7 +461,7 @@ describe('@kewen/dsh-sidebar-plus', () => {
       assert.equal(rightCol.hasAttribute(RIGHT_OPENING_ATTR), false)
       assert.equal(centerCol.hasAttribute(RIGHT_OPENING_ATTR), false)
 
-      // 4) Switch Rightbar Push -> Fullscreen (态1 -> 态2): FS_SETTLED deferred until flight completes
+      // 4) Switch Rightbar Push -> Fullscreen (态1 -> 态2): pure translate3d sheet + stripChrome counter-translate
       waapi.records.length = 0
       rightFs = true
       rightPanel.setAttribute('data-sidebar-right-panel', 'fullscreen')
@@ -459,11 +471,15 @@ describe('@kewen/dsh-sidebar-plus', () => {
       assert.equal(
         frame.hasAttribute(FS_SETTLED_ATTR),
         false,
-        'centerCol stays visible while fullscreen curtain expands',
+        'centerCol stays visible while fullscreen sheet glides',
       )
       const fsExpandAnim = waapi.records.find((r) => r.el === rightPanel && !r.cancelled)
-      assert.ok(fsExpandAnim, 'fullscreen clip-path reveal started')
-      assert.match(String(fsExpandAnim.keyframes[0]?.clipPath ?? ''), /^inset\(6px 6px 6px /)
+      assert.ok(fsExpandAnim, 'fullscreen translate3d sheet glide started')
+      assert.equal(fsExpandAnim.keyframes[0]?.transform, 'translate3d(720px, 0, 0)')
+      assert.equal(fsExpandAnim.keyframes[1]?.transform, 'translate3d(0px, 0, 0)')
+      const fsChromeAnim = waapi.records.find((r) => r.el === stripChrome && !r.cancelled)
+      assert.ok(fsChromeAnim, 'stripChrome counter-translated to stay pinned at top-right')
+      assert.equal(fsChromeAnim.keyframes[0]?.transform, 'translate3d(-720px, 0, 0)')
       waapi.finishAll()
       assert.equal(
         frame.hasAttribute(FS_SETTLED_ATTR),
@@ -471,7 +487,7 @@ describe('@kewen/dsh-sidebar-plus', () => {
         'FS_SETTLED_ATTR activates content-visibility: hidden once fullscreen settles',
       )
 
-      // 5) Switch Fullscreen -> Push (态2 -> 态1): spawns pure translate3d curtain and cleans up
+      // 5) Switch Fullscreen -> Push (态2 -> 态1): locks rightCol width and slides rightPanel back via translate3d
       waapi.records.length = 0
       rightFs = false
       rightPanel.setAttribute('data-sidebar-right-panel', 'push')
@@ -480,10 +496,16 @@ describe('@kewen/dsh-sidebar-plus', () => {
 
       assert.equal(frame.hasAttribute(FS_SETTLED_ATTR), false)
       assert.equal(frame.hasAttribute(FS_EXITING_ATTR), true)
-      assert.ok(frame.querySelector('.dsh-sp-fs-curtain-mask'), 'restore curtain mounted')
+      const fsRestoreAnim = waapi.records.find((r) => r.el === rightPanel && !r.cancelled)
+      assert.ok(fsRestoreAnim, 'fullscreen restore translate3d started on rightPanel')
+      assert.equal(fsRestoreAnim.keyframes[0]?.transform, 'translate3d(0px, 0, 0)')
+      assert.equal(fsRestoreAnim.keyframes[1]?.transform, 'translate3d(720px, 0, 0)')
+      const fsRestoreChrome = waapi.records.find((r) => r.el === stripChrome && !r.cancelled)
+      assert.ok(fsRestoreChrome, 'stripChrome counter-translated during fullscreen restore')
+      assert.equal(fsRestoreChrome.keyframes[1]?.transform, 'translate3d(-720px, 0, 0)')
       waapi.finishAll()
-      assert.equal(frame.querySelector('.dsh-sp-fs-curtain-mask'), null, 'curtain removed on settle')
       assert.equal(frame.hasAttribute(FS_EXITING_ATTR), false)
+      assert.equal(rightPanel.hasAttribute('data-dsh-sp-panel-lock'), false)
 
       // 6) Close Rightbar (600px -> 0px) and verify synchronous dispose mid-flight leaves zero residue
       waapi.records.length = 0

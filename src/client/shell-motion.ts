@@ -26,6 +26,7 @@ export const FLIGHT_ATTR = 'data-dsh-sp-flight'
 export const CARD_ATTR = 'data-dsh-sp-card'
 export const FS_SETTLED_ATTR = 'data-dsh-sp-fs-settled'
 export const FS_EXITING_ATTR = 'data-dsh-sp-fs-exiting'
+export const FS_LEFT_EXPANDING_ATTR = 'data-dsh-sp-fs-left-exp'
 export const LEFT_CLOSING_ATTR = 'data-dsh-sp-left-closing'
 export const LEFT_EXPANDING_ATTR = 'data-dsh-sp-left-expanding'
 export const RIGHT_OPENING_ATTR = 'data-dsh-sp-right-opening'
@@ -36,6 +37,8 @@ export const LEFT_DELTA_VAR = '--dsh-sp-left-delta'
 export const LEFT_CLOSE_W_VAR = '--dsh-sp-left-close-w'
 export const LAST_SIDEBAR_W_VAR = '--dsh-sp-last-sidebar-w'
 export const RIGHT_DELTA_VAR = '--dsh-sp-right-delta'
+export const SCROLL_PAD_L_VAR = '--dsh-sp-scroll-pad-l'
+export const SCROLL_PAD_R_VAR = '--dsh-sp-scroll-pad-r'
 export const CARD_BG_VAR = '--dsh-sp-card-bg'
 
 const CONTENT_WIDTH_PREF_KEY = 'dsh.conversation.contentWidth'
@@ -74,6 +77,8 @@ export interface ShellAnchorsSnapshot {
   headerCornerRect: BoxRect | null
   chatFlowRect: BoxRect | null
   composerCardRect: BoxRect | null
+  turnRailRect: BoxRect | null
+  toBottomRect: BoxRect | null
   rightStripTabsRect: BoxRect | null
   rightPaneBodyRect: BoxRect | null
   infoPanelVisible: boolean
@@ -214,6 +219,21 @@ function findComposerChildren(centerCol: HTMLElement | null): HTMLElement[] {
   return Array.from(seat.children).filter(isHtmlEl)
 }
 
+function findTurnRailNav(centerCol: HTMLElement | null): HTMLElement | null {
+  if (!centerCol) return null
+  return (
+    centerCol.querySelector<HTMLElement>('[data-conversation-scroll] nav[class*="_frame"]') ?? null
+  )
+}
+
+function findToBottomButton(centerCol: HTMLElement | null): HTMLElement | null {
+  if (!centerCol) return null
+  return (
+    centerCol.querySelector<HTMLElement>('[data-conversation-scroll] button[class*="_toBottom"]')
+    ?? null
+  )
+}
+
 function findHeaderElements(centerCol: HTMLElement | null) {
   const header = centerCol?.querySelector<HTMLElement>('[data-window-drag]') ?? null
   if (!header) {
@@ -235,14 +255,29 @@ function findHeaderElements(centerCol: HTMLElement | null) {
 }
 
 function findRightInnerTargets(panelEl: HTMLElement | null) {
-  if (!panelEl) return { stripTabs: null, paneBody: null }
+  if (!panelEl) {
+    return { stripTabs: null, addTabBtn: null, paneBody: null, isCenteredGuide: false }
+  }
   const stripTabs =
     panelEl.querySelector<HTMLElement>('[data-dockkit-strip-tabs]') ?? null
-  const paneBody =
+  const nextSib = stripTabs?.nextElementSibling ?? null
+  const addTabBtn =
+    isHtmlEl(nextSib) && !nextSib.hasAttribute('data-dockkit-strip-fill')
+      ? nextSib
+      : null
+  const innerChild =
     panelEl.querySelector<HTMLElement>(
       '[data-dockkit-pane-active] [data-sidebar-right-tab] > *, [data-dockkit-pane] [data-sidebar-right-tab] > *',
     ) ?? null
-  return { stripTabs, paneBody }
+  const isCenteredGuide =
+    Boolean(innerChild?.matches?.('[class*="_guide"]'))
+    || Boolean(innerChild?.querySelector?.('[class*="_guide"]'))
+  const dockPaneBody =
+    panelEl.querySelector<HTMLElement>(
+      '[data-dockkit-pane-active] > :not(:has([data-dockkit-strip])), [data-dockkit-pane] > :not(:has([data-dockkit-strip]))',
+    ) ?? null
+  const paneBody = isCenteredGuide ? innerChild : (dockPaneBody ?? innerChild)
+  return { stripTabs, addTabBtn, paneBody, isCenteredGuide }
 }
 
 function findPinnedInfoPanel(doc: Document): HTMLElement | null {
@@ -264,6 +299,8 @@ export function captureAnchors(
   const hdr = findHeaderElements(centerCol)
   const chatFlow = findChatFlowTarget(centerCol)
   const composerCard = findComposerCard(centerCol)
+  const turnRail = findTurnRailNav(centerCol)
+  const toBottomBtn = findToBottomButton(centerCol)
   const rightInner = findRightInnerTargets(rightPanel)
   const infoPanel = findPinnedInfoPanel(doc)
   const infoRect = readRect(infoPanel)
@@ -289,6 +326,8 @@ export function captureAnchors(
     headerCornerRect: readRect(hdr.corner),
     chatFlowRect: readRect(chatFlow),
     composerCardRect: readRect(composerCard),
+    turnRailRect: readRect(turnRail),
+    toBottomRect: readRect(toBottomBtn),
     rightStripTabsRect: readRect(rightInner.stripTabs),
     rightPaneBodyRect: readRect(rightInner.paneBody),
     infoPanelVisible: isVisibleRect(infoRect),
@@ -335,7 +374,6 @@ export class ShellMotionEngine {
   private readonly doc: Document
   private readonly onSettled?: () => void
   private readonly animatedEls = new Set<HTMLElement>()
-  private readonly curtains = new Set<HTMLElement>()
   private activeFlights = 0
   private fsSettleTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
@@ -384,15 +422,12 @@ export class ShellMotionEngine {
       cancelCompositorFlip(el)
     }
     this.animatedEls.clear()
-    for (const curtain of Array.from(this.curtains)) {
-      curtain.remove()
-    }
-    this.curtains.clear()
     this.activeFlights = 0
 
     if (!frame) return
     frame.removeAttribute(FLIGHT_ATTR)
     frame.removeAttribute(FS_EXITING_ATTR)
+    frame.removeAttribute(FS_LEFT_EXPANDING_ATTR)
 
     const rightCol = findRightCol(frame)
     const centerCol = findCenterCol(frame, rightCol)
@@ -419,6 +454,8 @@ export class ShellMotionEngine {
     centerCol.removeAttribute(RIGHT_OPENING_ATTR)
     centerCol.style.removeProperty(LEFT_DELTA_VAR)
     centerCol.style.removeProperty(RIGHT_DELTA_VAR)
+    centerCol.style.removeProperty(SCROLL_PAD_L_VAR)
+    centerCol.style.removeProperty(SCROLL_PAD_R_VAR)
     centerCol.style.removeProperty(CARD_BG_VAR)
   }
 
@@ -575,6 +612,7 @@ export class ShellMotionEngine {
             ? first.sidebarRect.right
             : 0
         const startTx = Math.min(0, Math.round(liveRight - sw))
+        frame.setAttribute(FS_LEFT_EXPANDING_ATTR, '')
         sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
         sidebarCol.style.zIndex = '42'
         this.launch(
@@ -585,7 +623,10 @@ export class ShellMotionEngine {
             { transform: 'translate3d(0px, 0, 0)' },
           ],
           DUR_LEFT_EXPAND,
-          () => this.cleanSidebarCol(sidebarCol),
+          () => {
+            frame.removeAttribute(FS_LEFT_EXPANDING_ATTR)
+            this.cleanSidebarCol(sidebarCol)
+          },
         )
       }
       this.flipRightPanelInners(frame, rightPanel, first, curr.sidebarCollapsed ? DUR_LEFT_COLLAPSE : DUR_LEFT_EXPAND)
@@ -602,6 +643,7 @@ export class ShellMotionEngine {
 
     // =========================================================================
     // 场景 B：右侧工作台三态宽度切换（态 1 分栏 <-> 态 2/3 全屏，且开合未变）
+    // 整张工作台面板以纯 translate3d 物理滑移推进/收拢，顶栏右侧动作簇反向补偿钉住右上角，零文字腰斩、零黑幕布
     // =========================================================================
     if (
       !prev.rightCollapsed
@@ -609,28 +651,27 @@ export class ShellMotionEngine {
       && prev.rightFullscreen !== curr.rightFullscreen
       && !sessionSwitched
     ) {
+      const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
+      const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
       if (curr.rightFullscreen) {
-        // 态 1 -> 态 2/3：保持底层 _centerCol 可见直至落定，防止左半屏闪黑
+        // 态 1 -> 态 2/3：保持底层 _centerCol 可见直至落定，整张全屏面板从分栏左界滑至左侧栏右缘
         frame.removeAttribute(FS_SETTLED_ATTR)
-        const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
-        const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
-        const targetW = Math.max(0, winW - activeLeftW)
-        const prevPanelLeft = isVisibleRect(first.rightPanelRect)
-          ? first.rightPanelRect.left
-          : winW - Math.max(240, prev.rightWidth || fallbackRightW)
-        const panelLeftNow = activeLeftW
-        const deltaLeft = Math.max(0, Math.round(prevPanelLeft - panelLeftNow))
-        const radius = curr.insetCard ? 15 : 0
+        const prevVisibleLeft =
+          isVisibleRect(first.rightColRect) && first.rightColRect.width > 4
+            ? first.rightColRect.left
+            : isVisibleRect(first.rightPanelRect)
+              ? first.rightPanelRect.left + gap
+              : winW - Math.max(240, prev.rightWidth || fallbackRightW)
+        const deltaX = Math.max(0, roundPx(prevVisibleLeft - activeLeftW))
 
-        if (rightPanel && deltaLeft > 4) {
+        if (rightPanel && deltaX > 4) {
+          const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
           this.launch(
             frame,
             rightPanel,
             [
-              {
-                clipPath: `inset(${gap}px ${gap}px ${gap}px ${deltaLeft}px round 0px ${radius}px ${radius}px 0px)`,
-              },
-              { clipPath: 'inset(0px 0px 0px 0px round 0px)' },
+              { transform: `translate3d(${deltaX}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
             ],
             DUR_MODE_EXPAND,
             (cancelled) => {
@@ -639,38 +680,69 @@ export class ShellMotionEngine {
               }
             },
           )
-          this.flipRightPanelInners(frame, rightPanel, first, DUR_MODE_EXPAND)
+          if (stripChrome) {
+            this.launch(
+              frame,
+              stripChrome,
+              [
+                { transform: `translate3d(${-deltaX}px, 0, 0)` },
+                { transform: 'translate3d(0px, 0, 0)' },
+              ],
+              DUR_MODE_EXPAND,
+            )
+          }
           this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, DUR_MODE_EXPAND)
         } else {
           frame.setAttribute(FS_SETTLED_ATTR, '')
         }
       } else {
-        // 态 2/3 -> 态 1：立即恢复 _centerCol 可见，并用纯 translate3d 幕布从全屏左缘平滑收拢至分栏左界
+        // 态 2/3 -> 态 1：锁定工作台为全屏宽度并以纯 translate3d 向右收拢至分栏轨道，自然揭开底层对话区
         frame.removeAttribute(FS_SETTLED_ATTR)
-        frame.setAttribute(FS_EXITING_ATTR, '')
-        const winW = curr.viewportWidth || this.doc.defaultView?.innerWidth || 1440
-        const activeLeftW = curr.sidebarCollapsed ? 0 : curr.sidebarWidth
+        const lastRightColRect = readRect(rightCol)
         const startLeft = isVisibleRect(first.rightPanelRect)
-          ? Math.max(activeLeftW, Math.round(first.rightPanelRect.left))
+          ? Math.max(activeLeftW, roundPx(first.rightPanelRect.left))
           : activeLeftW
         const rw = Math.max(240, Math.round(curr.rightWidth || fallbackRightW))
-        const endLeft = Math.max(startLeft, Math.round(winW - rw))
-        const deltaLeft = Math.max(0, endLeft - startLeft)
+        const splitLeft =
+          isVisibleRect(lastRightColRect) && lastRightColRect.width > 4
+            ? roundPx(lastRightColRect.left)
+            : Math.max(startLeft, Math.round(winW - rw))
+        const colRight =
+          isVisibleRect(lastRightColRect) && lastRightColRect.width > 4
+            ? roundPx(lastRightColRect.right)
+            : winW - gap
+        const deltaX = Math.max(0, roundPx(splitLeft - startLeft))
+        const lockedW = Math.max(240, Math.round(colRight - startLeft))
 
-        if (deltaLeft > 4) {
-          this.spawnFullscreenRestoreCurtain(
+        if (rightCol && rightPanel && deltaX > 4) {
+          const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
+          frame.setAttribute(FS_EXITING_ATTR, '')
+          rightCol.style.width = `${lockedW}px`
+          this.lockPanelWidth(rightPanel, `${lockedW}px`, `${lockedW}px`)
+          this.launch(
             frame,
-            startLeft,
-            winW - gap - startLeft,
-            gap,
-            curr.insetCard ? 15 : 0,
-            deltaLeft,
+            rightPanel,
+            [
+              { transform: 'translate3d(0px, 0, 0)' },
+              { transform: `translate3d(${deltaX}px, 0, 0)` },
+            ],
             DUR_MODE_RESTORE,
             () => {
               frame.removeAttribute(FS_EXITING_ATTR)
+              this.cleanRightCol(rightCol, rightPanel)
             },
           )
-          this.flipRightPanelInners(frame, rightPanel, first, DUR_MODE_RESTORE)
+          if (stripChrome) {
+            this.launch(
+              frame,
+              stripChrome,
+              [
+                { transform: 'translate3d(0px, 0, 0)' },
+                { transform: `translate3d(${-deltaX}px, 0, 0)` },
+              ],
+              DUR_MODE_RESTORE,
+            )
+          }
           this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, DUR_MODE_RESTORE)
         } else {
           frame.removeAttribute(FS_EXITING_ATTR)
@@ -746,8 +818,21 @@ export class ShellMotionEngine {
         if (deltaL > 2) {
           sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
           if (centerCol) {
+            const scroller = centerCol.querySelector<HTMLElement>('[data-conversation-scroll]')
+            let basePadL = 0
+            if (scroller) {
+              try {
+                basePadL =
+                  Number.parseFloat(
+                    this.doc.defaultView?.getComputedStyle?.(scroller)?.paddingLeft || '0',
+                  ) || 0
+              } catch {
+                basePadL = 0
+              }
+            }
             centerCol.setAttribute(LEFT_EXPANDING_ATTR, '')
             centerCol.style.setProperty(LEFT_DELTA_VAR, `${deltaL}px`)
+            centerCol.style.setProperty(SCROLL_PAD_L_VAR, `${roundPx(basePadL)}px`)
             centerCol.style.setProperty(CARD_BG_VAR, this.resolveCardFill(frame))
           }
           this.launch(
@@ -763,6 +848,7 @@ export class ShellMotionEngine {
               if (centerCol) {
                 centerCol.removeAttribute(LEFT_EXPANDING_ATTR)
                 centerCol.style.removeProperty(LEFT_DELTA_VAR)
+                centerCol.style.removeProperty(SCROLL_PAD_L_VAR)
                 centerCol.style.removeProperty(CARD_BG_VAR)
               }
             },
@@ -822,8 +908,21 @@ export class ShellMotionEngine {
 
           rightCol.setAttribute(RIGHT_OPENING_ATTR, '')
           if (centerCol) {
+            const scroller = centerCol.querySelector<HTMLElement>('[data-conversation-scroll]')
+            let basePadR = 0
+            if (scroller) {
+              try {
+                basePadR =
+                  Number.parseFloat(
+                    this.doc.defaultView?.getComputedStyle?.(scroller)?.paddingRight || '0',
+                  ) || 0
+              } catch {
+                basePadR = 0
+              }
+            }
             centerCol.setAttribute(RIGHT_OPENING_ATTR, '')
             centerCol.style.setProperty(RIGHT_DELTA_VAR, `${rightBoxW}px`)
+            centerCol.style.setProperty(SCROLL_PAD_R_VAR, `${roundPx(basePadR)}px`)
             centerCol.style.setProperty(CARD_BG_VAR, this.resolveCardFill(frame))
           }
           this.launch(
@@ -839,6 +938,7 @@ export class ShellMotionEngine {
               if (centerCol) {
                 centerCol.removeAttribute(RIGHT_OPENING_ATTR)
                 centerCol.style.removeProperty(RIGHT_DELTA_VAR)
+                centerCol.style.removeProperty(SCROLL_PAD_R_VAR)
                 centerCol.style.removeProperty(CARD_BG_VAR)
               }
             },
@@ -922,47 +1022,6 @@ export class ShellMotionEngine {
     }
   }
 
-  private spawnFullscreenRestoreCurtain(
-    frame: HTMLElement,
-    leftPx: number,
-    widthPx: number,
-    gapPx: number,
-    radiusPx: number,
-    deltaLeftPx: number,
-    duration: number,
-    onDone: () => void,
-  ): void {
-    const mask = this.doc.createElement('div')
-    mask.className = 'dsh-sp-fs-curtain-mask'
-    mask.setAttribute('aria-hidden', 'true')
-    mask.style.left = `${leftPx}px`
-    mask.style.width = `${Math.max(0, widthPx)}px`
-    mask.style.top = `${gapPx}px`
-    mask.style.bottom = `${gapPx}px`
-    mask.style.borderRadius = radiusPx > 0 ? `0 ${radiusPx}px ${radiusPx}px 0` : '0'
-
-    const sheet = this.doc.createElement('div')
-    sheet.className = 'dsh-sp-fs-curtain-sheet'
-    mask.appendChild(sheet)
-    frame.appendChild(mask)
-    this.curtains.add(mask)
-
-    this.launch(
-      frame,
-      sheet,
-      [
-        { transform: 'translate3d(0px, 0, 0)' },
-        { transform: `translate3d(${deltaLeftPx}px, 0, 0)` },
-      ],
-      duration,
-      () => {
-        this.curtains.delete(mask)
-        mask.remove()
-        onDone()
-      },
-    )
-  }
-
   private animateLeadingSeat(frame: HTMLElement, appearing: boolean): void {
     if (!appearing) return
     const leading = frame.querySelector<HTMLElement>(':scope > [data-shell-leading]')
@@ -1017,11 +1076,11 @@ export class ShellMotionEngine {
     first: ShellAnchorsSnapshot,
     duration: number,
   ): void {
-    const { stripTabs, paneBody } = findRightInnerTargets(rightPanel)
+    const { stripTabs, addTabBtn, paneBody, isCenteredGuide } = findRightInnerTargets(rightPanel)
     if (stripTabs && isVisibleRect(first.rightStripTabsRect)) {
       const last = readRect(stripTabs)
       if (isVisibleRect(last)) {
-        const dx = Math.round(first.rightStripTabsRect.left - last.left)
+        const dx = roundPx(first.rightStripTabsRect.left - last.left)
         if (Math.abs(dx) > 1.5) {
           this.launch(
             frame,
@@ -1032,13 +1091,26 @@ export class ShellMotionEngine {
             ],
             duration,
           )
+          if (addTabBtn) {
+            this.launch(
+              frame,
+              addTabBtn,
+              [
+                { transform: `translate3d(${dx}px, 0, 0)` },
+                { transform: 'translate3d(0px, 0, 0)' },
+              ],
+              duration,
+            )
+          }
         }
       }
     }
     if (paneBody && isVisibleRect(first.rightPaneBodyRect)) {
       const last = readRect(paneBody)
       if (isVisibleRect(last)) {
-        const dx = Math.round(centerX(first.rightPaneBodyRect) - centerX(last))
+        const dx = isCenteredGuide
+          ? roundPx(centerX(first.rightPaneBodyRect) - centerX(last))
+          : roundPx(first.rightPaneBodyRect.left - last.left)
         if (Math.abs(dx) > 1.5) {
           this.launch(
             frame,
@@ -1089,7 +1161,10 @@ export class ShellMotionEngine {
     if (chatFlow && isVisibleRect(first.chatFlowRect)) {
       const lastChat = readRect(chatFlow)
       if (isVisibleRect(lastChat)) {
-        const dx = Math.round(centerX(first.chatFlowRect) - centerX(lastChat))
+        const sameWidth = Math.abs(first.chatFlowRect.width - lastChat.width) <= 2
+        const dx = sameWidth
+          ? roundPx(centerX(first.chatFlowRect) - centerX(lastChat))
+          : roundPx(first.chatFlowRect.left - lastChat.left)
         if (Math.abs(dx) > 1.5) {
           this.launch(
             frame,
@@ -1109,7 +1184,10 @@ export class ShellMotionEngine {
     if (composerCard && composerChildren.length > 0 && isVisibleRect(first.composerCardRect)) {
       const lastCard = readRect(composerCard)
       if (isVisibleRect(lastCard)) {
-        const dx = Math.round(centerX(first.composerCardRect) - centerX(lastCard))
+        const sameWidth = Math.abs(first.composerCardRect.width - lastCard.width) <= 2
+        const dx = sameWidth
+          ? roundPx(centerX(first.composerCardRect) - centerX(lastCard))
+          : roundPx(first.composerCardRect.left - lastCard.left)
         if (Math.abs(dx) > 1.5) {
           for (const child of composerChildren) {
             this.launch(
@@ -1126,7 +1204,68 @@ export class ShellMotionEngine {
       }
     }
 
-    // 若关闭右栏时常驻「对话信息」面板（.hs-info-panel）恢复现身，令其随右栏退场同步轻盈滑入
+    // 轮次导航导轨（TurnNavigator）：动画其无 transform 的外层 .slot，避免覆盖 nav 自身的 translateY(-50%)
+    const turnRail = findTurnRailNav(centerCol)
+    const railTarget = isHtmlEl(turnRail?.parentElement) ? turnRail.parentElement : turnRail
+    if (turnRail && railTarget) {
+      const lastRail = readRect(turnRail)
+      if (isVisibleRect(lastRail)) {
+        if (isVisibleRect(first.turnRailRect)) {
+          const dx = roundPx(first.turnRailRect.left - lastRail.left)
+          if (Math.abs(dx) > 1.5) {
+            this.launch(
+              frame,
+              railTarget,
+              [
+                { transform: `translate3d(${dx}px, 0, 0)` },
+                { transform: 'translate3d(0px, 0, 0)' },
+              ],
+              duration,
+            )
+          }
+        } else {
+          this.launch(
+            frame,
+            railTarget,
+            [
+              { opacity: 0, transform: 'translate3d(-8px, 0, 0)', offset: 0, easing: 'linear' },
+              {
+                opacity: 0,
+                transform: 'translate3d(-8px, 0, 0)',
+                offset: 0.35,
+                easing: SHELL_EASING,
+              },
+              { opacity: 1, transform: 'translate3d(0px, 0, 0)', offset: 1 },
+            ],
+            duration,
+            undefined,
+            'linear',
+          )
+        }
+      }
+    }
+
+    // 悬浮「回到底部」按钮跟随正文右界同步滑行
+    const toBottomBtn = findToBottomButton(centerCol)
+    if (toBottomBtn && isVisibleRect(first.toBottomRect)) {
+      const lastBtn = readRect(toBottomBtn)
+      if (isVisibleRect(lastBtn)) {
+        const dx = roundPx(first.toBottomRect.left - lastBtn.left)
+        if (Math.abs(dx) > 1.5) {
+          this.launch(
+            frame,
+            toBottomBtn,
+            [
+              { transform: `translate3d(${dx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            duration,
+          )
+        }
+      }
+    }
+
+    // 若关闭右栏时常驻「对话信息」面板（.hs-info-panel）恢复现身，令其在右栏让出右半屏后轻盈淡入，零重影叠字
     const infoPanel = findPinnedInfoPanel(this.doc)
     const infoRect = readRect(infoPanel)
     if (infoPanel && isVisibleRect(infoRect) && !first.infoPanelVisible) {
@@ -1134,10 +1273,13 @@ export class ShellMotionEngine {
         frame,
         infoPanel,
         [
-          { opacity: 0, transform: 'translate3d(20px, 0, 0)' },
-          { opacity: 1, transform: 'translate3d(0px, 0, 0)' },
+          { opacity: 0, transform: 'translate3d(16px, 0, 0)', offset: 0, easing: 'linear' },
+          { opacity: 0, transform: 'translate3d(12px, 0, 0)', offset: 0.32, easing: SHELL_EASING },
+          { opacity: 1, transform: 'translate3d(0px, 0, 0)', offset: 1 },
         ],
         duration,
+        undefined,
+        'linear',
       )
     }
   }

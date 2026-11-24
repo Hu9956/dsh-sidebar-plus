@@ -8,9 +8,9 @@
 
 ## 核心特性
 
-- **全合成层 120fps 左右侧栏开合与三态切换（v0.2.0）**：
-  - **单次排版 + GPU WAAPI FLIP**：接管宿主 `grid-template-columns`、`margin`、`max-width` 与 `padding-right` 的 300ms 逐帧主线程重排，在第 0 帧一次性完成列宽提交并预同步 `--dsh-conversation-column-width`，全程由 GPU `translate3d` / `opacity` / `clip-path` 驱动；
-  - **物理空间一致与零黑缝**：支持 Inset 圆角卡片同心左圆角滑移、右栏分栏滑入底色无缝桥接、全屏落定后延迟挂载 `content-visibility: hidden` 免除后台聊天重排，以及任意时刻半途反向点击的实时坐标连续接力。
+- **全合成层 120fps 左右侧栏开合与三态切换（v0.2.4）**：
+  - **单次排版 + GPU WAAPI FLIP**：接管宿主 `grid-template-columns`、`margin`、`max-width` 与 `padding-right` 的 300ms 逐帧主线程重排，在第 0 帧一次性完成列宽提交并预同步 `--dsh-conversation-column-width`，全程由 GPU `translate3d` / `opacity` 驱动；
+  - **物理空间一致与零黑缝**：支持 Inset 圆角卡片同心左圆角滑移、右栏展开时滚动裁剪盒等量外扩（正文零腰斩、零悬空滚动条）、分栏 $\leftrightarrow$ 全屏整板 `translate3d` 滑行 + 顶栏右侧动作簇反向补偿钉住右上角、轮次导轨 `TurnNavigator` 同步跟手、常驻 `对话信息` 面板防重影遮蔽，以及任意时刻半途反向点击的实时坐标连续接力。
 - **三层渐进式视界（Codex 体验）**：
   - **态 1（分栏伴生）**：左侧栏 + 中间聊天 + 右侧工具（白板/浏览器/代码/监控）；
   - **态 2（宽幅工作台）**：点击右上角全屏，中间聊天区平滑收起，右侧面板占据中央主视界，**左侧导航栏完好保留、随时可用**；
