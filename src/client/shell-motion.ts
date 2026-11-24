@@ -83,6 +83,8 @@ export interface ShellAnchorsSnapshot {
   capturedAt: number
   leftWasClosing: boolean
   rightWasClosing: boolean
+  fsWasExiting: boolean
+  sidebarInnerOpacity: number
   sidebarRect: BoxRect | null
   centerRect: BoxRect | null
   rightColRect: BoxRect | null
@@ -321,6 +323,20 @@ export function captureAnchors(
   const rightInner = findRightInnerTargets(rightPanel)
   const infoPanel = findPinnedInfoPanel(doc)
   const infoRect = readRect(infoPanel)
+  let sidebarInnerOpacity = 1
+  const innerRoot = sidebarCol?.firstElementChild
+  if (isHtmlEl(innerRoot)) {
+    try {
+      const parsedOp = Number.parseFloat(
+        doc.defaultView?.getComputedStyle?.(innerRoot)?.opacity ?? '1',
+      )
+      if (Number.isFinite(parsedOp)) {
+        sidebarInnerOpacity = Math.min(1, Math.max(0, parsedOp))
+      }
+    } catch {
+      sidebarInnerOpacity = 1
+    }
+  }
 
   return {
     capturedAt: now,
@@ -332,6 +348,8 @@ export function captureAnchors(
       rightCol?.hasAttribute(RIGHT_CLOSING_ATTR)
       || rightCol?.hasAttribute(RIGHT_OPENING_ATTR),
     ),
+    fsWasExiting: frame.hasAttribute(FS_EXITING_ATTR),
+    sidebarInnerOpacity,
     sidebarRect: readRect(sidebarCol),
     centerRect: readRect(centerCol),
     rightColRect: readRect(rightCol),
@@ -392,7 +410,6 @@ export class ShellMotionEngine {
   private readonly onSettled?: () => void
   private readonly animatedEls = new Set<HTMLElement>()
   private activeFlights = 0
-  private fsSettleTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
 
   constructor(doc: Document, onSettled?: () => void) {
@@ -431,10 +448,6 @@ export class ShellMotionEngine {
   }
 
   cancelAll(frame: HTMLElement | null): void {
-    if (this.fsSettleTimer !== null) {
-      clearTimeout(this.fsSettleTimer)
-      this.fsSettleTimer = null
-    }
     for (const el of Array.from(this.animatedEls)) {
       cancelCompositorFlip(el)
     }
@@ -480,7 +493,12 @@ export class ShellMotionEngine {
     try {
       const win = this.doc.defaultView
       const scrim = win?.getComputedStyle?.(frame)?.getPropertyValue?.('--hs-card-scrim')?.trim()
-      if (scrim) return scrim
+      if (scrim) {
+        if (this.doc.documentElement?.hasAttribute('data-hs-wallpaper')) {
+          return 'linear-gradient(var(--hs-card-scrim), var(--hs-card-scrim)), var(--hs-wall-solid, var(--dsw-specific-sidebar-fill))'
+        }
+        return scrim
+      }
     } catch {
       /* ignore */
     }
@@ -570,7 +588,10 @@ export class ShellMotionEngine {
 
     this.syncRestingAttributes(frame, curr)
 
-    if (prefersReducedMotion(this.doc)) {
+    if (
+      prefersReducedMotion(this.doc)
+      || Boolean(this.doc.documentElement?.hasAttribute('data-dsh-reduce-motion'))
+    ) {
       this.syncRestingAttributes(frame, curr)
       return
     }
@@ -608,7 +629,7 @@ export class ShellMotionEngine {
       if (curr.sidebarCollapsed) {
         const sw = Math.max(180, Math.round(prev.sidebarWidth || fallbackSidebarW))
         const liveRight = isVisibleRect(first.sidebarRect) ? first.sidebarRect.right : sw
-        const startTx = Math.min(0, Math.round(liveRight - sw))
+        const startTx = Math.min(0, roundPx(liveRight - sw))
         fsLeftDur = scaleFlightDuration(DUR_LEFT_COLLAPSE, Math.abs(-sw - startTx), sw)
         sidebarCol.setAttribute(LEFT_CLOSING_ATTR, '')
         sidebarCol.style.width = `${sw}px`
@@ -630,7 +651,7 @@ export class ShellMotionEngine {
           first.leftWasClosing && isVisibleRect(first.sidebarRect)
             ? first.sidebarRect.right
             : 0
-        const startTx = Math.min(0, Math.round(liveRight - sw))
+        const startTx = Math.min(0, roundPx(liveRight - sw))
         fsLeftDur = scaleFlightDuration(DUR_LEFT_EXPAND, Math.abs(startTx), sw)
         frame.setAttribute(FS_LEFT_EXPANDING_ATTR, '')
         sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
@@ -650,8 +671,9 @@ export class ShellMotionEngine {
         )
         const innerRoot = sidebarCol.firstElementChild
         if (isHtmlEl(innerRoot)) {
-          const ratio = Math.min(1, Math.max(0, Math.abs(startTx) / sw))
-          const startOpacity = Number((1 - 0.16 * ratio).toFixed(3))
+          const startOpacity = first.leftWasClosing
+            ? Number(first.sidebarInnerOpacity.toFixed(3))
+            : 0.84
           this.launch(
             frame,
             innerRoot,
@@ -688,17 +710,20 @@ export class ShellMotionEngine {
         // 态 1 -> 态 2/3：保持底层 _centerCol 可见直至落定，整张全屏面板从分栏左界滑至左侧栏右缘
         frame.removeAttribute(FS_SETTLED_ATTR)
         const prevVisibleLeft =
-          isVisibleRect(first.rightColRect) && first.rightColRect.width > 4
-            ? first.rightColRect.left
-            : isVisibleRect(first.rightPanelRect)
-              ? first.rightPanelRect.left + gap
-              : winW - Math.max(240, prev.rightWidth || fallbackRightW)
+          first.fsWasExiting && isVisibleRect(first.rightPanelRect)
+            ? first.rightPanelRect.left
+            : isVisibleRect(first.rightColRect) && first.rightColRect.width > 4
+              ? first.rightColRect.left
+              : isVisibleRect(first.rightPanelRect)
+                ? first.rightPanelRect.left + gap
+                : winW - Math.max(240, prev.rightWidth || fallbackRightW)
         const deltaX = Math.max(0, roundPx(prevVisibleLeft - activeLeftW))
         const fullSpan = Math.max(
           1,
           winW - activeLeftW - Math.max(240, prev.rightWidth || fallbackRightW),
         )
         const modeDur = scaleFlightDuration(DUR_MODE_EXPAND, deltaX, fullSpan)
+        const ratio = Math.min(1, Math.max(0, deltaX / fullSpan))
 
         if (rightPanel && deltaX > 4) {
           const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
@@ -727,7 +752,13 @@ export class ShellMotionEngine {
               modeDur,
             )
           }
-          this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, modeDur)
+          this.parallaxCenterUnderFullscreen(
+            frame,
+            centerCol,
+            roundPx(-40 * (1 - ratio)),
+            -40,
+            modeDur,
+          )
         } else {
           frame.setAttribute(FS_SETTLED_ATTR, '')
         }
@@ -751,6 +782,7 @@ export class ShellMotionEngine {
         const lockedW = Math.max(240, Math.round(colRight - startLeft))
         const fullSpan = Math.max(1, splitLeft - activeLeftW)
         const modeDur = scaleFlightDuration(DUR_MODE_RESTORE, deltaX, fullSpan)
+        const ratio = Math.min(1, Math.max(0, deltaX / fullSpan))
 
         if (rightCol && rightPanel && deltaX > 4) {
           const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
@@ -781,7 +813,13 @@ export class ShellMotionEngine {
               modeDur,
             )
           }
-          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, modeDur)
+          this.parallaxCenterUnderFullscreen(
+            frame,
+            centerCol,
+            roundPx(-40 * ratio),
+            0,
+            modeDur,
+          )
         } else {
           frame.removeAttribute(FS_EXITING_ATTR)
         }
@@ -833,12 +871,15 @@ export class ShellMotionEngine {
         )
         const innerRoot = sidebarCol.firstElementChild
         if (isHtmlEl(innerRoot)) {
+          const startOp = first.leftWasClosing
+            ? Number(first.sidebarInnerOpacity.toFixed(3))
+            : 1
           this.launch(
             frame,
             innerRoot,
             [
-              { opacity: 1, offset: 0, easing: 'linear' },
-              { opacity: 1, offset: 0.35, easing: 'ease-out' },
+              { opacity: startOp, offset: 0, easing: 'linear' },
+              { opacity: startOp, offset: 0.35, easing: 'ease-out' },
               { opacity: 0, offset: 1 },
             ],
             leftDur,
@@ -901,8 +942,9 @@ export class ShellMotionEngine {
           )
           const innerRoot = sidebarCol.firstElementChild
           if (isHtmlEl(innerRoot)) {
-            const ratio = Math.min(1, Math.max(0, deltaL / fullSpan))
-            const startOpacity = Number((1 - 0.16 * ratio).toFixed(3))
+            const startOpacity = first.leftWasClosing
+              ? Number(first.sidebarInnerOpacity.toFixed(3))
+              : 0.84
             this.launch(
               frame,
               innerRoot,
@@ -932,6 +974,7 @@ export class ShellMotionEngine {
               ? Math.max(0, Math.round(first.rightPanelRect.left - activeLeftW))
               : targetW
           const rightDur = scaleFlightDuration(DUR_RIGHT_OPEN, startTx, targetW)
+          const ratio = Math.min(1, Math.max(0, startTx / targetW))
           if (rightPanel) {
             this.launch(
               frame,
@@ -947,7 +990,13 @@ export class ShellMotionEngine {
                 }
               },
             )
-            this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, rightDur)
+            this.parallaxCenterUnderFullscreen(
+              frame,
+              centerCol,
+              roundPx(-40 * (1 - ratio)),
+              -40,
+              rightDur,
+            )
           }
         } else if (rightCol && rightPanel) {
           const rw = Math.max(240, Math.round(curr.rightWidth || fallbackRightW))
@@ -1020,6 +1069,7 @@ export class ShellMotionEngine {
             Math.max(0, fsW + 2 - startTx),
             fsW + 2,
           )
+          const ratio = Math.min(1, Math.max(0, (fsW + 2 - startTx) / (fsW + 2)))
 
           rightCol.setAttribute(RIGHT_CLOSING_ATTR, '')
           rightCol.setAttribute(RIGHT_CLOSING_FS_ATTR, '')
@@ -1035,7 +1085,13 @@ export class ShellMotionEngine {
             rightDur,
             () => this.cleanRightCol(rightCol, rightPanel),
           )
-          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, rightDur)
+          this.parallaxCenterUnderFullscreen(
+            frame,
+            centerCol,
+            roundPx(-40 * ratio),
+            0,
+            rightDur,
+          )
         } else if (rightCol && rightPanel) {
           const rw = Math.max(240, Math.round(prev.rightWidth || fallbackRightW))
           const rightBoxW = Math.max(180, rw - gap)
@@ -1366,7 +1422,7 @@ export class ShellMotionEngine {
     if (!el || !isVisibleRect(firstRect)) return
     const lastRect = readRect(el)
     if (!isVisibleRect(lastRect)) return
-    const dx = Math.round(firstRect.left - lastRect.left)
+    const dx = roundPx(firstRect.left - lastRect.left)
     if (Math.abs(dx) <= 1.5) return
     this.launch(
       frame,

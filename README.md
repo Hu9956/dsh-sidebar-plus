@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **全合成层 120fps 左右侧栏开合与三态切换（v0.2.6）**：
+- **全合成层 120fps 左右侧栏开合与三态切换（v0.2.7）**：
   - **Apple Sheet 丝滑曲线 + 半途自适应时长**：采用单调无超调的 `cubic-bezier(0.32, 0.72, 0, 1)`（左栏收起 `280ms` / 展开 `320ms`，右栏工作台打开 `340ms` / 关闭 `300ms`），温和起步消除前几帧硬跳感，半途反向打断时按剩余行程比例 $\sqrt{d}$ 自适应收敛时长，并补齐左栏展开微淡入衔接；
   - **单次排版 + GPU WAAPI FLIP**：接管宿主 `grid-template-columns`、`margin`、`max-width` 与 `padding-right` 的 300ms 逐帧主线程重排，在第 0 帧一次性完成列宽提交并预同步 `--dsh-conversation-column-width`，全程由 GPU `translate3d` / `opacity` 驱动；
   - **物理空间一致与零黑缝**：支持 Inset 圆角卡片同心左圆角滑移、右栏展开时滚动裁剪盒等量外扩（正文零腰斩、零悬空滚动条）、分栏 $\leftrightarrow$ 全屏整板 `translate3d` 滑行 + 顶栏右侧动作簇反向补偿钉住右上角、轮次导轨 `TurnNavigator` 同步跟手、常驻 `对话信息` 面板防重影遮蔽，以及任意时刻半途反向点击的实时坐标连续接力。

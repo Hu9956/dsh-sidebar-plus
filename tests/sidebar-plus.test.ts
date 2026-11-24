@@ -190,6 +190,9 @@ describe('@kewen/dsh-sidebar-plus', () => {
         style.textContent ?? '',
         /\[data-dsh-sp-flight\]\s+\[data-conversation-scroll\]\s*\{[^}]*overflow-x:\s*hidden\s*!important/,
       )
+      assert.match(style.textContent ?? '', /corner-shape:\s*superellipse\(1\.7\)/)
+      assert.doesNotMatch(style.textContent ?? '', /corner-shape:\s*round/)
+      assert.match(style.textContent ?? '', /html\[data-dsh-reduce-motion\]/)
 
       const dispose2 = injectSidebarPlusStyles()
       assert.equal(
@@ -534,6 +537,33 @@ describe('@kewen/dsh-sidebar-plus', () => {
       const fsRestoreChrome = waapi.records.find((r) => r.el === stripChrome && !r.cancelled)
       assert.ok(fsRestoreChrome, 'stripChrome counter-translated during fullscreen restore')
       assert.equal(fsRestoreChrome.keyframes[1]?.transform, 'translate3d(-720px, 0, 0)')
+
+      // 5b) Interrupt Fullscreen -> Push mid-flight at tx = +300px (left = 580px) and reverse back to Fullscreen
+      waapi.setLiveShift(rightPanel, 300)
+      win.dispatchEvent(new win.Event('pointerdown', { bubbles: true }))
+      rightFs = true
+      rightPanel.setAttribute('data-sidebar-right-panel', 'fullscreen')
+      frame.setAttribute('data-rightbar-fullscreen', '')
+      await flushMutations()
+
+      assert.equal(fsRestoreAnim.cancelled, true, 'fullscreen restore cancelled cleanly on reversal')
+      assert.equal(frame.hasAttribute(FS_EXITING_ATTR), false)
+      const fsReverseAnim = waapi.records.find((r) => r.el === rightPanel && !r.cancelled)
+      assert.ok(fsReverseAnim, 're-entering fullscreen mid-flight glides from live panel position')
+      assert.equal(
+        fsReverseAnim.keyframes[0]?.transform,
+        'translate3d(300px, 0, 0)',
+        'reverses smoothly from +300px instead of snapping to 0px via locked rightCol width',
+      )
+      waapi.finishAll()
+      assert.equal(frame.hasAttribute(FS_SETTLED_ATTR), true)
+
+      // Restore back to Push cleanly before step 6
+      waapi.records.length = 0
+      rightFs = false
+      rightPanel.setAttribute('data-sidebar-right-panel', 'push')
+      frame.removeAttribute('data-rightbar-fullscreen')
+      await flushMutations()
       waapi.finishAll()
       assert.equal(frame.hasAttribute(FS_EXITING_ATTR), false)
       assert.equal(rightPanel.hasAttribute('data-dsh-sp-panel-lock'), false)
@@ -590,6 +620,14 @@ describe('@kewen/dsh-sidebar-plus', () => {
 
       assert.equal(waapi.records.length, 0, 'session switch snaps instantly with zero phantom animation')
       assert.equal(frame.hasAttribute(FLIGHT_ATTR), false)
+
+      // Also verify in-app html[data-dsh-reduce-motion] suppresses sliding FLIP flights
+      doc.documentElement.setAttribute('data-dsh-reduce-motion', '')
+      frame.setAttribute('data-sidebar-collapsed', '')
+      frame.style.gridTemplateColumns = '0px minmax(0px, 1fr) minmax(0px, 0px)'
+      await flushMutations()
+      assert.equal(waapi.records.length, 0, 'data-dsh-reduce-motion skips sliding FLIP flight')
+
       sync.dispose()
     })
   })

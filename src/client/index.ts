@@ -1,5 +1,5 @@
 /**
- * @kewen/dsh-sidebar-plus Client Plugin (v0.2.6)
+ * @kewen/dsh-sidebar-plus Client Plugin (v0.2.7)
  * macOS 三栏壳层合成层动效与三态工作台引擎（左侧栏开合 / 分栏伴生 / 宽幅工作台 / 极致沉浸）
  *
  * 实现要点：
@@ -254,7 +254,7 @@ ${CF}[${CARD_ATTR}]:not([data-sidebar-drawer]) > ${SEL.sidebar}[${LEFT_EXPANDING
   left: calc(100% + 0.5px);
   width: 15px;
   border-radius: 15px 0 0 15px; /* dsh-allow-corner */
-  corner-shape: round; /* dsh-allow-corner */
+  corner-shape: superellipse(1.7); /* dsh-allow-corner */
   box-shadow: 0 0 0 0.5px var(--dsw-alias-border-l3), -8px 0 0 8px var(--dsw-specific-sidebar-fill); /* dsh-allow-optical */
   clip-path: inset(-6px 0px -6px -2px);
   pointer-events: none;
@@ -327,7 +327,7 @@ ${CF}[${CARD_ATTR}][${FS_EXITING_ATTR}] > ${SEL.rightCol} {
   right: 6px !important;
   bottom: 6px !important;
   border-radius: 0 15px 15px 0 !important; /* dsh-allow-corner */
-  corner-shape: round !important; /* dsh-allow-corner */
+  corner-shape: superellipse(1.7) !important; /* dsh-allow-corner */
 }
 
 /* 右侧栏打开期间：主区卡片底色与滚动裁剪盒等量向右延展（内边距同步补偿保持终态列宽 0 重排），彻底消除正文右侧腰斩截断与悬空滚动条 */
@@ -369,7 +369,7 @@ ${CF} > ${SEL.center}[${RIGHT_OPENING_ATTR}]::after {
 }
 ${CF}[${CARD_ATTR}] > ${SEL.center}[${RIGHT_OPENING_ATTR}]::after {
   border-radius: 0 15px 15px 0; /* dsh-allow-corner */
-  corner-shape: round; /* dsh-allow-corner */
+  corner-shape: superellipse(1.7); /* dsh-allow-corner */
 }
 ${CF} > ${SEL.rightCol}[${RIGHT_OPENING_ATTR}] {
   background: transparent !important;
@@ -398,7 +398,7 @@ ${CF}[${CARD_ATTR}] > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}]:not([${RIGHT_CLOSIN
   right: 6px !important;
   bottom: 6px !important;
   border-radius: 0 15px 15px 0 !important; /* dsh-allow-corner */
-  corner-shape: round !important; /* dsh-allow-corner */
+  corner-shape: superellipse(1.7) !important; /* dsh-allow-corner */
 }
 ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}][${RIGHT_CLOSING_FS_ATTR}] {
   z-index: 40 !important;
@@ -428,6 +428,9 @@ ${F}[data-rightbar-fullscreen]:has(${P}) > ${SEL.leading} {
   ${F} ${P} {
     transition: none !important;
   }
+}
+html[data-dsh-reduce-motion] ${F} ${P} {
+  transition: none !important;
 }
 `
 
