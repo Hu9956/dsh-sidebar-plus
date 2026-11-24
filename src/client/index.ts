@@ -1,5 +1,5 @@
 /**
- * @kewen/dsh-sidebar-plus Client Plugin (v0.2.7)
+ * @kewen/dsh-sidebar-plus Client Plugin (v0.2.8)
  * macOS 三栏壳层合成层动效与三态工作台引擎（左侧栏开合 / 分栏伴生 / 宽幅工作台 / 极致沉浸）
  *
  * 实现要点：
@@ -125,6 +125,14 @@ ${COMP} {
 /* 隔离主区内部 sticky 输入框座（z-index: 9），防止其逃逸至根层叠上下文穿透全屏工作台面板 */
 ${CF} > ${SEL.center} {
   isolation: isolate;
+}
+/* 非壁纸圆角卡片模式下：将 ConversationRoot ([data-phase]) 的直角实色底上移至外层 15px 圆角 _centerCol，
+   修复 _centerCol 为绕开 kClipPath 设为 overflow: visible 后子层直角背景溢出吞掉四个内圆角的问题 */
+${COMP}:not([data-hs-wallpaper]):not([data-fullscreen]) ${SEL.frame}[${CARD_ATTR}] > ${SEL.center} {
+  background: var(--dsw-alias-bg-base);
+}
+${COMP}:not([data-fullscreen]) ${SEL.frame}[${CARD_ATTR}] > ${SEL.center} [data-phase] {
+  background: transparent !important;
 }
 ${CF}[data-rightbar-fullscreen] ${SEL.panel} {
   z-index: 40 !important;
@@ -327,7 +335,7 @@ ${CF}[${CARD_ATTR}][${FS_EXITING_ATTR}] > ${SEL.rightCol} {
   right: 6px !important;
   bottom: 6px !important;
   border-radius: 0 15px 15px 0 !important; /* dsh-allow-corner */
-  corner-shape: superellipse(1.7) !important; /* dsh-allow-corner */
+  corner-shape: round !important; /* dsh-allow-corner */
 }
 
 /* 右侧栏打开期间：主区卡片底色与滚动裁剪盒等量向右延展（内边距同步补偿保持终态列宽 0 重排），彻底消除正文右侧腰斩截断与悬空滚动条 */
@@ -398,7 +406,7 @@ ${CF}[${CARD_ATTR}] > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}]:not([${RIGHT_CLOSIN
   right: 6px !important;
   bottom: 6px !important;
   border-radius: 0 15px 15px 0 !important; /* dsh-allow-corner */
-  corner-shape: superellipse(1.7) !important; /* dsh-allow-corner */
+  corner-shape: round !important; /* dsh-allow-corner */
 }
 ${CF} > ${SEL.rightCol}[${RIGHT_CLOSING_ATTR}][${RIGHT_CLOSING_FS_ATTR}] {
   z-index: 40 !important;

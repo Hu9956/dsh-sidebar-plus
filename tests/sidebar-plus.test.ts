@@ -191,7 +191,7 @@ describe('@kewen/dsh-sidebar-plus', () => {
         /\[data-dsh-sp-flight\]\s+\[data-conversation-scroll\]\s*\{[^}]*overflow-x:\s*hidden\s*!important/,
       )
       assert.match(style.textContent ?? '', /corner-shape:\s*superellipse\(1\.7\)/)
-      assert.doesNotMatch(style.textContent ?? '', /corner-shape:\s*round/)
+      assert.match(style.textContent ?? '', /\[data-phase\]\s*\{\s*background:\s*transparent\s*!important/)
       assert.match(style.textContent ?? '', /html\[data-dsh-reduce-motion\]/)
 
       const dispose2 = injectSidebarPlusStyles()
