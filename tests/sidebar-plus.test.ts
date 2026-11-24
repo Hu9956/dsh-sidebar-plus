@@ -179,6 +179,10 @@ describe('@kewen/dsh-sidebar-plus', () => {
         /var\(--dsh-ease-out,\s*var\(--ds-ease-in-out,\s*ease-in-out\)\)/,
       )
       assert.match(style.textContent ?? '', /html\[data-dsh-dragging\]\s+iframe/)
+      assert.match(
+        style.textContent ?? '',
+        /\[data-dsh-sp-flight\]\s+\[data-conversation-scroll\]\s*\{[^}]*overflow-x:\s*hidden\s*!important/,
+      )
 
       const dispose2 = injectSidebarPlusStyles()
       assert.equal(
