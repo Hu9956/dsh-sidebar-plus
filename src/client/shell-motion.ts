@@ -45,13 +45,30 @@ const CONTENT_WIDTH_PREF_KEY = 'dsh.conversation.contentWidth'
 const CONTENT_MIN_PX = 640
 const CONTENT_EDGE_BUDGET_PX = 176
 
-const SHELL_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
-const DUR_LEFT_COLLAPSE = 240
-const DUR_LEFT_EXPAND = 260
-const DUR_RIGHT_OPEN = 260
-const DUR_RIGHT_CLOSE = 240
-const DUR_MODE_EXPAND = 260
-const DUR_MODE_RESTORE = 240
+export const SHELL_EASING = 'cubic-bezier(0.32, 0.72, 0, 1)'
+export const DUR_LEFT_COLLAPSE = 280
+export const DUR_LEFT_EXPAND = 320
+export const DUR_RIGHT_OPEN = 340
+export const DUR_RIGHT_CLOSE = 300
+export const DUR_MODE_EXPAND = 340
+export const DUR_MODE_RESTORE = 320
+
+/**
+ * 半途反向打断时按剩余行程比例自适应收敛时长（t ∝ √d，满行程保持 100% 基准时长）：
+ * 消除短程折返仍跑满全程导致的拖沓感，同时保证同轮所有协同合成层共享完全一致的毫秒数。
+ */
+export function scaleFlightDuration(
+  baseDuration: number,
+  travelPx: number,
+  fullSpanPx: number,
+  minDuration = 160,
+): number {
+  if (!(fullSpanPx > 1) || !(travelPx >= 0)) return baseDuration
+  const ratio = Math.min(1, Math.max(0, travelPx / fullSpanPx))
+  if (ratio >= 0.96) return baseDuration
+  const scaled = Math.round(baseDuration * (0.42 + 0.58 * Math.sqrt(ratio)))
+  return Math.max(minDuration, Math.min(baseDuration, scaled))
+}
 
 export interface BoxRect {
   left: number
@@ -587,10 +604,12 @@ export class ShellMotionEngine {
       && sidebarCol
     ) {
       frame.setAttribute(FS_SETTLED_ATTR, '')
+      let fsLeftDur = DUR_LEFT_COLLAPSE
       if (curr.sidebarCollapsed) {
         const sw = Math.max(180, Math.round(prev.sidebarWidth || fallbackSidebarW))
         const liveRight = isVisibleRect(first.sidebarRect) ? first.sidebarRect.right : sw
         const startTx = Math.min(0, Math.round(liveRight - sw))
+        fsLeftDur = scaleFlightDuration(DUR_LEFT_COLLAPSE, Math.abs(-sw - startTx), sw)
         sidebarCol.setAttribute(LEFT_CLOSING_ATTR, '')
         sidebarCol.style.width = `${sw}px`
         sidebarCol.style.setProperty(LEFT_CLOSE_W_VAR, `${sw}px`)
@@ -602,7 +621,7 @@ export class ShellMotionEngine {
             { transform: `translate3d(${startTx}px, 0, 0)` },
             { transform: `translate3d(${-sw}px, 0, 0)` },
           ],
-          DUR_LEFT_COLLAPSE,
+          fsLeftDur,
           () => this.cleanSidebarCol(sidebarCol),
         )
       } else {
@@ -612,6 +631,7 @@ export class ShellMotionEngine {
             ? first.sidebarRect.right
             : 0
         const startTx = Math.min(0, Math.round(liveRight - sw))
+        fsLeftDur = scaleFlightDuration(DUR_LEFT_EXPAND, Math.abs(startTx), sw)
         frame.setAttribute(FS_LEFT_EXPANDING_ATTR, '')
         sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
         sidebarCol.style.zIndex = '42'
@@ -622,15 +642,26 @@ export class ShellMotionEngine {
             { transform: `translate3d(${startTx}px, 0, 0)` },
             { transform: 'translate3d(0px, 0, 0)' },
           ],
-          DUR_LEFT_EXPAND,
+          fsLeftDur,
           () => {
             frame.removeAttribute(FS_LEFT_EXPANDING_ATTR)
             this.cleanSidebarCol(sidebarCol)
           },
         )
+        const innerRoot = sidebarCol.firstElementChild
+        if (isHtmlEl(innerRoot)) {
+          const ratio = Math.min(1, Math.max(0, Math.abs(startTx) / sw))
+          const startOpacity = Number((1 - 0.16 * ratio).toFixed(3))
+          this.launch(
+            frame,
+            innerRoot,
+            [{ opacity: startOpacity }, { opacity: 1 }],
+            fsLeftDur,
+          )
+        }
       }
-      this.flipRightPanelInners(frame, rightPanel, first, curr.sidebarCollapsed ? DUR_LEFT_COLLAPSE : DUR_LEFT_EXPAND)
-      this.animateLeadingSeat(frame, curr.sidebarCollapsed)
+      this.flipRightPanelInners(frame, rightPanel, first, fsLeftDur)
+      this.animateLeadingSeat(frame, curr.sidebarCollapsed, fsLeftDur)
       return
     }
 
@@ -663,6 +694,11 @@ export class ShellMotionEngine {
               ? first.rightPanelRect.left + gap
               : winW - Math.max(240, prev.rightWidth || fallbackRightW)
         const deltaX = Math.max(0, roundPx(prevVisibleLeft - activeLeftW))
+        const fullSpan = Math.max(
+          1,
+          winW - activeLeftW - Math.max(240, prev.rightWidth || fallbackRightW),
+        )
+        const modeDur = scaleFlightDuration(DUR_MODE_EXPAND, deltaX, fullSpan)
 
         if (rightPanel && deltaX > 4) {
           const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
@@ -673,7 +709,7 @@ export class ShellMotionEngine {
               { transform: `translate3d(${deltaX}px, 0, 0)` },
               { transform: 'translate3d(0px, 0, 0)' },
             ],
-            DUR_MODE_EXPAND,
+            modeDur,
             (cancelled) => {
               if (!cancelled && !this.disposed && frame.hasAttribute('data-rightbar-fullscreen')) {
                 frame.setAttribute(FS_SETTLED_ATTR, '')
@@ -688,10 +724,10 @@ export class ShellMotionEngine {
                 { transform: `translate3d(${-deltaX}px, 0, 0)` },
                 { transform: 'translate3d(0px, 0, 0)' },
               ],
-              DUR_MODE_EXPAND,
+              modeDur,
             )
           }
-          this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, DUR_MODE_EXPAND)
+          this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, modeDur)
         } else {
           frame.setAttribute(FS_SETTLED_ATTR, '')
         }
@@ -713,6 +749,8 @@ export class ShellMotionEngine {
             : winW - gap
         const deltaX = Math.max(0, roundPx(splitLeft - startLeft))
         const lockedW = Math.max(240, Math.round(colRight - startLeft))
+        const fullSpan = Math.max(1, splitLeft - activeLeftW)
+        const modeDur = scaleFlightDuration(DUR_MODE_RESTORE, deltaX, fullSpan)
 
         if (rightCol && rightPanel && deltaX > 4) {
           const stripChrome = rightPanel.querySelector<HTMLElement>('[data-dockkit-strip-chrome]')
@@ -726,7 +764,7 @@ export class ShellMotionEngine {
               { transform: 'translate3d(0px, 0, 0)' },
               { transform: `translate3d(${deltaX}px, 0, 0)` },
             ],
-            DUR_MODE_RESTORE,
+            modeDur,
             () => {
               frame.removeAttribute(FS_EXITING_ATTR)
               this.cleanRightCol(rightCol, rightPanel)
@@ -740,10 +778,10 @@ export class ShellMotionEngine {
                 { transform: 'translate3d(0px, 0, 0)' },
                 { transform: `translate3d(${-deltaX}px, 0, 0)` },
               ],
-              DUR_MODE_RESTORE,
+              modeDur,
             )
           }
-          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, DUR_MODE_RESTORE)
+          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, modeDur)
         } else {
           frame.removeAttribute(FS_EXITING_ATTR)
         }
@@ -773,6 +811,12 @@ export class ShellMotionEngine {
         const endBorderX = lastCenterRect?.left ?? gap
         const startTx = roundPx(startBorderX - (sw + cardSep))
         const endTx = roundPx(endBorderX - (sw + cardSep))
+        const fullSpan = Math.max(1, sw - gap + cardSep)
+        const leftDur = scaleFlightDuration(
+          DUR_LEFT_COLLAPSE,
+          Math.abs(endTx - startTx),
+          fullSpan,
+        )
 
         sidebarCol.setAttribute(LEFT_CLOSING_ATTR, '')
         sidebarCol.style.width = `${sw}px`
@@ -784,7 +828,7 @@ export class ShellMotionEngine {
             { transform: `translate3d(${startTx}px, 0, 0)` },
             { transform: `translate3d(${endTx}px, 0, 0)` },
           ],
-          DUR_LEFT_COLLAPSE,
+          leftDur,
           () => this.cleanSidebarCol(sidebarCol),
         )
         const innerRoot = sidebarCol.firstElementChild
@@ -794,16 +838,16 @@ export class ShellMotionEngine {
             innerRoot,
             [
               { opacity: 1, offset: 0, easing: 'linear' },
-              { opacity: 1, offset: 0.45, easing: 'ease-out' },
+              { opacity: 1, offset: 0.35, easing: 'ease-out' },
               { opacity: 0, offset: 1 },
             ],
-            DUR_LEFT_COLLAPSE,
+            leftDur,
             undefined,
             'linear',
           )
         }
-        this.animateLeadingSeat(frame, true)
-        centerDuration = DUR_LEFT_COLLAPSE
+        this.animateLeadingSeat(frame, true, leftDur)
+        centerDuration = leftDur
         shouldFlipCenter = true
       } else {
         // 展开左侧栏：0px -> 280px
@@ -814,6 +858,8 @@ export class ShellMotionEngine {
             : (first.centerRect?.left ?? gap)
         const endBorderX = lastCenterRect?.left ?? sw + cardSep
         const deltaL = Math.max(0, roundPx(endBorderX - startBorderX))
+        const fullSpan = Math.max(1, sw - gap + cardSep)
+        const leftDur = scaleFlightDuration(DUR_LEFT_EXPAND, deltaL, fullSpan)
 
         if (deltaL > 2) {
           sidebarCol.setAttribute(LEFT_EXPANDING_ATTR, '')
@@ -842,7 +888,7 @@ export class ShellMotionEngine {
               { transform: `translate3d(${-deltaL}px, 0, 0)` },
               { transform: 'translate3d(0px, 0, 0)' },
             ],
-            DUR_LEFT_EXPAND,
+            leftDur,
             () => {
               this.cleanSidebarCol(sidebarCol)
               if (centerCol) {
@@ -853,8 +899,19 @@ export class ShellMotionEngine {
               }
             },
           )
+          const innerRoot = sidebarCol.firstElementChild
+          if (isHtmlEl(innerRoot)) {
+            const ratio = Math.min(1, Math.max(0, deltaL / fullSpan))
+            const startOpacity = Number((1 - 0.16 * ratio).toFixed(3))
+            this.launch(
+              frame,
+              innerRoot,
+              [{ opacity: startOpacity }, { opacity: 1 }],
+              leftDur,
+            )
+          }
         }
-        centerDuration = DUR_LEFT_EXPAND
+        centerDuration = leftDur
         shouldFlipCenter = true
       }
     }
@@ -874,6 +931,7 @@ export class ShellMotionEngine {
             first.rightWasClosing && isVisibleRect(first.rightPanelRect)
               ? Math.max(0, Math.round(first.rightPanelRect.left - activeLeftW))
               : targetW
+          const rightDur = scaleFlightDuration(DUR_RIGHT_OPEN, startTx, targetW)
           if (rightPanel) {
             this.launch(
               frame,
@@ -882,14 +940,14 @@ export class ShellMotionEngine {
                 { transform: `translate3d(${startTx}px, 0, 0)` },
                 { transform: 'translate3d(0px, 0, 0)' },
               ],
-              DUR_RIGHT_OPEN,
+              rightDur,
               (cancelled) => {
                 if (!cancelled && !this.disposed && frame.hasAttribute('data-rightbar-fullscreen')) {
                   frame.setAttribute(FS_SETTLED_ATTR, '')
                 }
               },
             )
-            this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, DUR_RIGHT_OPEN)
+            this.parallaxCenterUnderFullscreen(frame, centerCol, 0, -40, rightDur)
           }
         } else if (rightCol && rightPanel) {
           const rw = Math.max(240, Math.round(curr.rightWidth || fallbackRightW))
@@ -905,6 +963,7 @@ export class ShellMotionEngine {
           const startTx = wasVisibleMidFlight
             ? Math.max(0, Math.min(rw, Math.round(first.rightPanelRect!.left - panelRestLeft)))
             : Math.max(rightBoxW, Math.round(colRight - panelRestLeft))
+          const rightDur = scaleFlightDuration(DUR_RIGHT_OPEN, startTx, rightBoxW)
 
           rightCol.setAttribute(RIGHT_OPENING_ATTR, '')
           if (centerCol) {
@@ -932,7 +991,7 @@ export class ShellMotionEngine {
               { transform: `translate3d(${startTx}px, 0, 0)` },
               { transform: 'translate3d(0px, 0, 0)' },
             ],
-            DUR_RIGHT_OPEN,
+            rightDur,
             () => {
               rightCol.removeAttribute(RIGHT_OPENING_ATTR)
               if (centerCol) {
@@ -943,7 +1002,7 @@ export class ShellMotionEngine {
               }
             },
           )
-          centerDuration = DUR_RIGHT_OPEN
+          centerDuration = shouldFlipCenter ? Math.max(centerDuration, rightDur) : rightDur
           shouldFlipCenter = true
         }
       } else {
@@ -956,6 +1015,11 @@ export class ShellMotionEngine {
             ? first.rightPanelRect.left
             : activeLeftW
           const startTx = Math.max(0, Math.round(livePanelLeft - activeLeftW))
+          const rightDur = scaleFlightDuration(
+            DUR_RIGHT_CLOSE,
+            Math.max(0, fsW + 2 - startTx),
+            fsW + 2,
+          )
 
           rightCol.setAttribute(RIGHT_CLOSING_ATTR, '')
           rightCol.setAttribute(RIGHT_CLOSING_FS_ATTR, '')
@@ -968,10 +1032,10 @@ export class ShellMotionEngine {
               { transform: `translate3d(${startTx}px, 0, 0)` },
               { transform: `translate3d(${fsW + 2}px, 0, 0)` },
             ],
-            DUR_RIGHT_CLOSE,
+            rightDur,
             () => this.cleanRightCol(rightCol, rightPanel),
           )
-          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, DUR_RIGHT_CLOSE)
+          this.parallaxCenterUnderFullscreen(frame, centerCol, -40, 0, rightDur)
         } else if (rightCol && rightPanel) {
           const rw = Math.max(240, Math.round(prev.rightWidth || fallbackRightW))
           const rightBoxW = Math.max(180, rw - gap)
@@ -988,6 +1052,11 @@ export class ShellMotionEngine {
             ? Math.max(0, Math.min(rw, Math.round(first.rightPanelRect.left - panelBaseLeft)))
             : 0
           const endTx = Math.max(rw, Math.ceil(colRight - panelBaseLeft)) + 2
+          const rightDur = scaleFlightDuration(
+            DUR_RIGHT_CLOSE,
+            Math.max(0, endTx - startTx),
+            endTx,
+          )
 
           this.launch(
             frame,
@@ -996,10 +1065,10 @@ export class ShellMotionEngine {
               { transform: `translate3d(${startTx}px, 0, 0)` },
               { transform: `translate3d(${endTx}px, 0, 0)` },
             ],
-            DUR_RIGHT_CLOSE,
+            rightDur,
             () => this.cleanRightCol(rightCol, rightPanel),
           )
-          centerDuration = DUR_RIGHT_CLOSE
+          centerDuration = shouldFlipCenter ? Math.max(centerDuration, rightDur) : rightDur
           shouldFlipCenter = true
         }
       }
@@ -1022,7 +1091,11 @@ export class ShellMotionEngine {
     }
   }
 
-  private animateLeadingSeat(frame: HTMLElement, appearing: boolean): void {
+  private animateLeadingSeat(
+    frame: HTMLElement,
+    appearing: boolean,
+    duration = DUR_LEFT_COLLAPSE,
+  ): void {
     if (!appearing) return
     const leading = frame.querySelector<HTMLElement>(':scope > [data-shell-leading]')
     if (!leading) return
@@ -1030,10 +1103,10 @@ export class ShellMotionEngine {
       frame,
       leading,
       [
-        { opacity: 0, transform: 'translate3d(-10px, 0, 0)' },
+        { opacity: 0, transform: 'translate3d(-8px, 0, 0)' },
         { opacity: 1, transform: 'translate3d(0px, 0, 0)' },
       ],
-      DUR_LEFT_COLLAPSE,
+      duration,
     )
   }
 

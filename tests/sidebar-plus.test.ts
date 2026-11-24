@@ -20,6 +20,8 @@ import {
   parseSidebarColumn,
   RIGHT_CLOSING_ATTR,
   RIGHT_OPENING_ATTR,
+  scaleFlightDuration,
+  SHELL_EASING,
   SIDEBAR_PLUS_CSS,
   SidebarWidthSync,
   STYLE_ID,
@@ -166,6 +168,11 @@ describe('@kewen/dsh-sidebar-plus', () => {
     assert.equal(parseRightbarColumn('0px minmax(0px, 1fr) minmax(0px, 0px)'), 0)
     assert.equal(parseRightbarColumn('280px minmax(0, 1fr) 480.5px'), 480.5)
     assert.equal(parseRightbarColumn('280px 1fr auto'), null)
+
+    assert.equal(SHELL_EASING, 'cubic-bezier(0.32, 0.72, 0, 1)')
+    assert.equal(scaleFlightDuration(320, 274.5, 274.5), 320)
+    assert.equal(scaleFlightDuration(320, 80, 280), 234)
+    assert.equal(scaleFlightDuration(280, 4, 280), 160)
   })
 
   it('injectSidebarPlusStyles mounts data-plugin-css style with --dsh-ease-out curve and cleans up idempotently', async () => {
@@ -411,8 +418,12 @@ describe('@kewen/dsh-sidebar-plus', () => {
       assert.ok(collapseAnim, 'sidebarCol WAAPI collapse flight started')
       assert.equal(collapseAnim.keyframes[0]?.transform, 'translate3d(0px, 0, 0)')
       assert.equal(collapseAnim.keyframes[1]?.transform, 'translate3d(-274.5px, 0, 0)')
+      assert.equal(collapseAnim.options.duration, 280)
+      assert.equal(collapseAnim.options.easing, SHELL_EASING)
       const chatAnim = waapi.records.find((r) => r.el === chatFlow && !r.cancelled)
       assert.ok(chatAnim, 'chatFlow FLIP glide started simultaneously')
+      assert.equal(chatAnim.options.duration, 280)
+      assert.equal(chatAnim.options.easing, SHELL_EASING)
       const railAnim = waapi.records.find((r) => r.el === turnRailSlot && !r.cancelled)
       assert.ok(railAnim, 'TurnNavigator outer .slot FLIP glide started simultaneously')
       assert.equal(railAnim.keyframes[0]?.transform, 'translate3d(274.5px, 0, 0)')
@@ -441,6 +452,22 @@ describe('@kewen/dsh-sidebar-plus', () => {
         'translate3d(-120px, 0, 0)',
         'handoff starts continuously at -120px instead of snapping back to -275px',
       )
+      assert.equal(expandAnim.options.easing, SHELL_EASING)
+      assert.ok(
+        Number(expandAnim.options.duration) < 320 && Number(expandAnim.options.duration) >= 160,
+        'mid-flight reversal scales duration proportionally to remaining span',
+      )
+      const expandChatAnim = waapi.records.find((r) => r.el === chatFlow && !r.cancelled)
+      assert.equal(
+        expandChatAnim?.options.duration,
+        expandAnim.options.duration,
+        'center FLIP stays locked to exact same scaled duration as sidebar',
+      )
+      const expandInnerAnim = waapi.records.find(
+        (r) => r.el === sidebarCol.firstElementChild && !r.cancelled,
+      )
+      assert.ok(expandInnerAnim, 'innerRoot gentle fade-in accompanies left expand')
+      assert.equal(expandInnerAnim.keyframes[1]?.opacity, 1)
 
       waapi.finishAll()
       assert.equal(sidebarCol.hasAttribute(LEFT_EXPANDING_ATTR), false)

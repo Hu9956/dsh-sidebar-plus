@@ -1,5 +1,5 @@
 /**
- * @kewen/dsh-sidebar-plus Client Plugin (v0.2.5)
+ * @kewen/dsh-sidebar-plus Client Plugin (v0.2.6)
  * macOS 三栏壳层合成层动效与三态工作台引擎（左侧栏开合 / 分栏伴生 / 宽幅工作台 / 极致沉浸）
  *
  * 实现要点：
@@ -34,8 +34,10 @@ import {
   RIGHT_CLOSING_FS_ATTR,
   RIGHT_DELTA_VAR,
   RIGHT_OPENING_ATTR,
+  scaleFlightDuration,
   SCROLL_PAD_L_VAR,
   SCROLL_PAD_R_VAR,
+  SHELL_EASING,
   ShellMotionEngine,
   type ShellAnchorsSnapshot,
   type ShellStateSnapshot,
@@ -62,6 +64,8 @@ export {
   LEFT_EXPANDING_ATTR,
   RIGHT_CLOSING_ATTR,
   RIGHT_OPENING_ATTR,
+  scaleFlightDuration,
+  SHELL_EASING,
 }
 
 /** DSH 侧栏初始宽度（与 layoutInfo.sidebar 默认值一致），仅作 JS 写入前的回退 */
