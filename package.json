@@ -10,11 +10,12 @@
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./package.json": "./package.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "dsh": {
     "meta": {
-      "title": "【界面】侧栏全屏",
+      "title": "侧栏全屏",
       "description": "macOS 桌面端右侧栏全屏三态切换，解决右侧栏全屏遮挡左侧导航栏的问题。"
     },
     "bundle": {
@@ -48,7 +49,8 @@
     "cordis.patch.yml",
     "README.md",
     "LICENSE",
-    "icon.svg"
+    "icon.svg",
+    "locale/"
   ],
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.4",
