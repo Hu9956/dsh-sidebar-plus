@@ -1,6 +1,6 @@
 {
   "name": "@kewen/dsh-sidebar-plus",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "private": true,
   "description": "DSH 侧栏 Plus：为 macOS 桌面端带来 Codex 级全屏三态体验，彻底解决右侧栏全屏遮挡左侧导航栏的官方缺陷。",
   "icon": "./icon.svg",
@@ -13,6 +13,10 @@
     "./icon": "./icon.svg"
   },
   "dsh": {
+    "meta": {
+      "title": "【界面】侧栏全屏",
+      "description": "macOS 桌面端右侧栏全屏三态切换，解决右侧栏全屏遮挡左侧导航栏的问题。"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
